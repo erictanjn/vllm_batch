@@ -70,6 +70,8 @@ class DeepseekV2MLP(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        #二者的计算逻辑y=w1x+w3x
+        #所以w1 w3适合融合在一起计算，用了MergedColumnParallelLinear
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size, [intermediate_size] * 2,
             bias=False,
@@ -109,7 +111,7 @@ class DeepseekV2MoE(nn.Module):
         if config.hidden_act != "silu":
             raise ValueError(f"Unsupported activation: {config.hidden_act}. "
                              "Only silu is supported for now.")
-
+        #路由层选择专家
         self.gate = ReplicatedLinear(config.hidden_size,
                                      config.n_routed_experts,
                                      bias=False,
@@ -120,9 +122,13 @@ class DeepseekV2MoE(nn.Module):
                 torch.empty(config.n_routed_experts))
         else:
             self.gate.e_score_correction_bias = None
-
+        #这个用来定义专家层
+        #所谓融合FusedMoE 其实就是把down_proj + silu + up_proj 做了融合 即w1 w2 w3都放在一个module了
+        #而不是像qwen2那种dense结构，区分gate_up_proj(mlp1 用MergedColumnParallelLinear)和down_proj(用row切)
         self.experts = FusedMoE(
+            #n_routed_experts是全局一共有多少个expert，比如v3是256
             num_experts=config.n_routed_experts,
+            #一个token需要发给几个专家，v3是8
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -139,6 +145,7 @@ class DeepseekV2MoE(nn.Module):
         if config.n_shared_experts is not None:
             intermediate_size = (config.moe_intermediate_size *
                                  config.n_shared_experts)
+        #shared_expert是mlp层
             self.shared_experts = DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
@@ -151,6 +158,7 @@ class DeepseekV2MoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        # 共享专家层
         if self.n_shared_experts is not None:
             shared_output = self.shared_experts(hidden_states)
         # router_logits: (num_tokens, n_experts)
@@ -170,9 +178,25 @@ class DeepseekV2MoE(nn.Module):
                 # This is a special case to avoid FP16 overflow
                 final_hidden_states = final_hidden_states + shared_output \
                     * (1. / self.routed_scaling_factor)
+                
+        # 这里的tp_size是用户配置的get_tensor_model_parallel_world_size()
+        # 无论开不开ep，self.tp_size都是>1的，都会走下面的逻辑，这里是ffn的计算逻辑
+        #不开ep:
+        #tp不仅负责attention还负责专家ffn
+        #这里对上面self.experts()的结果(单layer单卡w13 w2两个矩阵运算后的结果)进行allreduce，聚合出本层的最终答案
+        #一般如果使用了rowparallinear这种，这里就不需要管了，因为这些linear的forward实现了聚合
+        #但fusedmoe并没使用，自己实现的参数分片计算聚合逻辑
+
+        #开启ep:
+        #tp只负责attention，不负责专家ffn
+        #有个误解是开了ep，tp_size为1就不走这里了，这里只负责不开ep时候tp的聚合
+        #其实开了ep，fusedMoE module会用tp_size dp_size配置计算ep配置，把FusedMoE的tp_size设为1，但并不影响这里的DeepseekV2MoE.tp_size
+        # ep在self.experts中计算的是单layer单卡ep并行的结果，还是需要在这里allreduce来实现topk expert的聚合
         if self.tp_size > 1:
             final_hidden_states = tensor_model_parallel_all_reduce(
                 final_hidden_states)
+            
+        #最终的目标是所有卡进行allreduce答案，因为每张卡上都是全局输入，所以在expert内进行了dp allreduce，上面又进行了
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -479,7 +503,7 @@ class DeepseekV2MLAAttention(nn.Module):
                              k_pe,
                              output_shape=hidden_states.shape)
 
-
+#专家层
 class DeepseekV2DecoderLayer(nn.Module):
 
     def __init__(
@@ -728,6 +752,9 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
             ("gate_up_proj", "up_proj", 1),
         ]
 
+        #把w1 w3合成一个para name了，相当于在外部存储的w1w3是分开存的，加载到para内存后
+        # w1w3合并在一起，叫experts.w13
+        #这个map是全量参数的map，因为每个进程都拿到的外部模型参数都是全量的，只是加载到内存的不一定是全部，只加载自己负责的ep和tp那部分
         # Params for weights, fp8 weight scales, fp8 activation scales
         # (param_name, weight_name, expert_id, shard_id)
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
@@ -735,13 +762,18 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts)
-
+        
+        #self.named_parameters()是pytorch中，module的自带函数，会自动递归遍历模型
+        #根据Python代码中定义的模型结构拿到每层的各个权重，name以及对应权重和loaded_weight一致
+        #params是内存中处理后的权重,把外部加载进来的权重按照dict的格式load进来
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
+        #weights是从外部读进来的权重，也是权重的名字-权重对
+        #假设name是model.layers.26.mlp.experts.62.down_proj.weight，loaded_weight是对应的权重
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-
+            #区分层index
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
@@ -770,18 +802,22 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 break
-            else:
+            else:#这里处理load expert模块
+                #主要实现的是把load进来的参数加载到模型文件的类(params_dict)中，会有一些矩阵的合并，比如w1w3
                 for mapping in expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
+                    #这个替代主要是为了w13的合并，把w1 w3的名字映射在内存中的para变成w13
                     name = name.replace(weight_name, param_name)
 
                     if is_pp_missing_parameter(name, self):
                         continue
-
                     param = params_dict[name]
                     weight_loader = param.weight_loader
+                    #调用FusedMoE的weight_loader方法
+                    #对某个特定expert进行load
+                    #已经是从所有模型权重中选择expert ID后的了，后面加载只需要考虑tp即可
                     weight_loader(param,
                                   loaded_weight,
                                   name,

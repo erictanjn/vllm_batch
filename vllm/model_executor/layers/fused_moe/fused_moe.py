@@ -32,7 +32,10 @@ def write_zeros_to_output(c_ptr, stride_cm, stride_cn, pid_n, N, offs_token,
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-@triton.jit
+@triton.jit 
+#这是一段在GPU上执行的triton代码
+#会在每一个core上执行
+#完成真正ffn的计算
 def fused_moe_kernel_gptq_awq(
         # Pointers to matrices
         a_ptr,
@@ -129,11 +132,14 @@ def fused_moe_kernel_gptq_awq(
         return
     offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(
         tl.int64)
+    #拿到当前core处理的token
     offs_token = tl.load(sorted_token_ids_ptr + offs_token_id)
     token_mask = offs_token < num_valid_tokens
-
+    #拿到当前token对应的expert
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if off_experts == -1:
+    #如果处理该token的expert不在该卡上，那么跳过，把该expert对该token的output置为0
+    #在这里实现了只用本地expert处理对应的token
         # -----------------------------------------------------------
         # Write back zeros to the output when the expert is not
         # in the current expert parallel rank.
@@ -141,7 +147,7 @@ def fused_moe_kernel_gptq_awq(
                               offs_token, token_mask, BLOCK_SIZE_M,
                               BLOCK_SIZE_N, compute_type)
         return
-
+    #该token的expert在该卡上，完成ffn矩阵计算
     offs_bn = (pid_n * BLOCK_SIZE_N +
                tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -572,7 +578,9 @@ def moe_align_block_size_triton(
         tokens_per_thread,
     )
 
-
+#根据各种信息变成GPU计算的形式
+#   如果用triton就需要为triton计算准备数据，把数据变成triton block的格式
+#   如果不用triton，就直接调用torch的算子
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -605,16 +613,30 @@ def moe_align_block_size(
     Padding ensures that during block matrix multiplication, the dimensions
     align correctly.
 
-    Example:
+    Example:假设有4个token top_k=3
     Given topk_ids = [[2, 3, 4], [1, 2, 4], [1, 3, 4], [1, 2, 3]],
     block_size = 4, and num_experts = 4:
     - We initially have 12 tokens (after repeating 'top_k' times) and 4 experts,
         with each expert needing to process 3 tokens.
     - As block_size is 4, we pad 1 token for each expert.
-    - First, flatten topk_ids to [2, 3, 4, 1, 2, 4, 1, 3, 4, 1, 2, 3].
+        每个token要找3个expert，所以4个token重复3次，得到12个
+    - First, flatten topk_ids to 
+    [2, 3, 4, 1, 2, 4, 1, 3, 4, 1, 2, 3]. 每个token对应的处理expert
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]. token的索引从0-11
+
     - Then append padding tokens [12, 12, 12, 12] for each block.
     - After sorting by expert index, we obtain token_ids
+        用expert的索引给token排序 
+        sorted_ids：
         [3, 6, 9, 12, 0, 4, 10, 12, 1, 7, 11, 12, 2, 5, 8, 12].
+        3, 6, 9, 12号token - 0号expert 12号token不存在，只是充数 -block0
+        0, 4, 10, 12  - 1号expert -block1
+        1, 7, 11, 12  - 2号expert -block2
+        2, 5, 8, 12  - 3号expert -block3
+
+        expert_ids：
+        [0,1,2,3] 表示每个block对应的专家号
+
         Tokens 12 are non-existent (padding) and are ignored in
         the subsequent matrix multiplication.
     - The padding ensures that the total number of tokens is now divisible
@@ -1029,7 +1051,9 @@ def try_get_optimal_moe_config(
                                         is_marlin, block_shape)
     return config
 
-
+#此时所有卡上的hidden_states和gating_output都一样
+#fused_topk的结果，每张卡也一样
+#output topk_weights, topk_ids dim[1]从输入n_experts变成了nums_topk
 def fused_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1040,7 +1064,6 @@ def fused_topk(
         "Number of tokens mismatch")
 
     M, _ = hidden_states.shape
-
     topk_weights = torch.empty(M,
                                topk,
                                dtype=torch.float32,
@@ -1064,8 +1087,8 @@ def fused_topk(
 
     if renormalize:
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-
-    return topk_weights, topk_ids
+    
+    return topk_weights, topk_ids #这俩维度应该是[num_tokens,nums_topk]
 
 
 # This is used by the Deepseek-V2 and Deepseek-V3 model
@@ -1289,6 +1312,8 @@ def fused_experts(hidden_states: torch.Tensor,
             block_shape)
 
 
+#实现单卡上ffn层的计算
+#无论ep/tp都会走这里，只是tp每张卡ep_rank都=0,即每张卡负责所有专家，任何token都会被路由到所有卡上
 def fused_experts_impl(hidden_states: torch.Tensor,
                        w1: torch.Tensor,
                        w2: torch.Tensor,
@@ -1357,6 +1382,9 @@ def fused_experts_impl(hidden_states: torch.Tensor,
         (M, topk_ids.shape[1], N))
     intermediate_cache3 = cache13[:M * top_k_num * w2.shape[1]].view(
         (M, topk_ids.shape[1], w2.shape[1]))
+    #[num_tokens,num_expert,hidden_size]
+    # num_tokens 全局token数 
+    # num_expert 全局expert数
 
     # This needs separate memory since it's used concurrently with cache1
     intermediate_cache2 = torch.empty((M * top_k_num, N // 2),
@@ -1376,7 +1404,7 @@ def fused_experts_impl(hidden_states: torch.Tensor,
         out_hidden_states = hidden_states
     else:
         out_hidden_states = torch.empty_like(hidden_states)
-
+    #把单机整个计算分成小chunk，要不计算太大会oom
     for chunk in range((num_tokens // CHUNK_SIZE) + 1):
         begin_chunk_idx, end_chunk_idx = (chunk * CHUNK_SIZE,
                                           min((chunk + 1) * CHUNK_SIZE,
@@ -1392,6 +1420,7 @@ def fused_experts_impl(hidden_states: torch.Tensor,
             # chunk. Note that in most cases we only have one chunk
             # so the cache size and config are already set correctly and
             # do not need to be adjusted.
+            #w1 w2 w3矩阵相乘的中间结果
             intermediate_cache1 = intermediate_cache1[:tokens_in_chunk]
             intermediate_cache2 = intermediate_cache2[:tokens_in_chunk *
                                                       topk_ids.shape[1]]
@@ -1401,10 +1430,13 @@ def fused_experts_impl(hidden_states: torch.Tensor,
         curr_topk_ids = topk_ids[begin_chunk_idx:end_chunk_idx]
         curr_topk_weights = topk_weights[begin_chunk_idx:end_chunk_idx]
 
+        
         sorted_token_ids, expert_ids, num_tokens_post_padded = (
             moe_align_block_size(curr_topk_ids, config['BLOCK_SIZE_M'],
                                  global_num_experts, expert_map))
-
+        #完成w13计算
+        #这里传入了curr_topk_ids，如果没有local expert不在该token的curr_topk_ids中
+        #即不负责该token处理，直接返回，那么对应该token的output依旧是0
         invoke_fused_moe_kernel(curr_hidden_states,
                                 w1,
                                 intermediate_cache1,
@@ -1433,7 +1465,10 @@ def fused_experts_impl(hidden_states: torch.Tensor,
                                       intermediate_cache1.view(-1, N))
         else:
             raise ValueError(f"Unsupported FusedMoe activation: {activation}")
+        #理论上来说 tp的时候，w13和w2计算之间，w13的结果需要通信每张卡得到全量结果再继续
+        #但这里W13是列切，W2是行切，同dense MLP的实现，省去中间一次all gather，所以两个矩阵乘之间这里不需要通信
 
+        #完成w2计算
         invoke_fused_moe_kernel(intermediate_cache2,
                                 w2,
                                 intermediate_cache3,
@@ -1453,7 +1488,21 @@ def fused_experts_impl(hidden_states: torch.Tensor,
                                 use_int8_w8a16=use_int8_w8a16,
                                 use_int4_w4a16=use_int4_w4a16,
                                 block_shape=block_shape)
+        
+        #w13 w2矩阵运算会在单机上调用fused_moe_kernel_gptq_awq triton kernel来计算
+        #最终生成intermediate_cache3 [num_tokens,num_expert,hidden_size] 全局token-全局expert-结果
+        #如果当前expert不负责该token，那么该token-当前expert-结果为0
+        #如果当前expert负责该token，那么该token-当前expert-结果不为0
 
+
+        #intermediate_cache3：[num_tokens,num_expert,hidden_size] num_tokens=全局tokens
+        #  ->
+        #out_hidden_states：[num_tokens,hidden_size]
+        #假设这张卡上有多个expert对该token处理，这里相当于在单卡上对该token用这多个expert用moe_sum算子进行聚合
+        #然后后面再用dp tp在卡间和node间聚合
+        #这些聚合都是在dim0为num_tokens=全局token [num_tokens,hidden_size]这张大表的基础上聚合
+        #大家都是一份数据，所以直接allreduce即可
+        #不过里面的内容不一样，是每张卡每个expert计算的结果
         ops.moe_sum(intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states[begin_chunk_idx:end_chunk_idx])
     return out_hidden_states
