@@ -168,7 +168,7 @@ class FlashMLAState(MLACommonState[FlashMLAMetadata]):
         input_buffers["decode_num_splits"].copy_(
             attn_metadata.decode_metadata.decode_num_splits)
 
-
+#用户代码会直接调用这里，decode重新实现了，但是prefill还是用common的
 class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
 
     def __init__(
@@ -214,19 +214,23 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
 
     def _forward_decode(
         self,
-        q_nope: torch.Tensor,
-        q_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
+        q_nope: torch.Tensor,#norope 增量q 这时候已经@矩阵吸收矩阵
+        q_pe: torch.Tensor,#rope 增量q
+        kv_c_and_k_pe_cache: torch.Tensor,#此时kv既有存量kv+增量h生成的kv
         attn_metadata: FlashMLAMetadata,
     ) -> torch.Tensor:
         assert kv_c_and_k_pe_cache.numel() > 0
 
         decode_meta = attn_metadata.decode_metadata
         assert decode_meta is not None
-
+        #用rope的增量q和不rope的增量q拼出mla的输入增量q
         q = torch.cat([q_nope, q_pe], dim=-1)\
             .unsqueeze(1) # Add seqlen dim of 1 (decode)
+        #这个flash_mla实现了带kvcache的pagedattention计算
+        #这里调用了ops.flashmla里面的算子，然后进一步直接调用了torch的算子
 
+        #decode使用该算子，该算子主要优化了mla中对kvcache的访问
+        #prefill使用flash_attn_varlen_func算子，该算子是通用flashattention算子，主要优化计算
         o, _ = flash_mla_with_kvcache(
             q=q,
             k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),  # Add head dim of 1
@@ -238,5 +242,5 @@ class FlashMLAImpl(MLACommonImpl[FlashMLAMetadata]):
             softmax_scale=self.scale,
             causal=True,
         )
-
+        #和o融合矩阵计算
         return self._v_up_proj_and_o_proj(o)

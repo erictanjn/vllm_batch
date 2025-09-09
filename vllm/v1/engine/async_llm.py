@@ -35,7 +35,7 @@ from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 
 logger = init_logger(__name__)
 
-
+#在线engine
 class AsyncLLM(EngineClient):
 
     def __init__(
@@ -84,6 +84,7 @@ class AsyncLLM(EngineClient):
         # EngineCore (starts the engine in background process).
         self.engine_core = EngineCoreClient.make_client(
             multiprocess_mode=True,
+            #生成同步的实现 SyncMPClient 给离线使用
             asyncio_mode=True,
             vllm_config=vllm_config,
             executor_class=executor_class,
@@ -143,6 +144,7 @@ class AsyncLLM(EngineClient):
         """Add new request to the AsyncLLM."""
 
         # 1) Create a new output queue for the request.
+        #给每个req创建一个output queue asyncio.Queue[RequestOutput]
         queue: asyncio.Queue[RequestOutput] = asyncio.Queue()
 
         # 2) Fan out child requests (for n>1)
@@ -205,9 +207,9 @@ class AsyncLLM(EngineClient):
             # we can call __init__ before the event loop, which enables us
             # to handle startup failure gracefully in the OpenAI server.
             if self.output_handler is None:
+                #后台异步协程 来处理enginecore的output 存到q中
                 self.output_handler = asyncio.create_task(
                     self._run_output_handler())
-
             q = await self.add_request(
                 request_id,
                 prompt,
@@ -217,18 +219,19 @@ class AsyncLLM(EngineClient):
                 prompt_adapter_request=prompt_adapter_request,
                 priority=priority,
             )
-
             # The output_handler task pushes items into the queue.
             # This task pulls from the queue and yields to caller.
             finished = False
             while not finished:
                 # Note: drain queue without await if possible (avoids
                 # task switching under load which helps performance).
+                #从q中不断读取结果，用yield流式返回给api_server
                 out = q.get_nowait() if not q.empty() else await q.get()
 
                 # Coalesce any additional queued outputs
                 while not q.empty():
                     next_out = q.get_nowait()
+                    #不断给out追加，把生成的多个token追加
                     if sampling_params.output_kind == RequestOutputKind.DELTA:
                         out.add(next_out)
                     else:
@@ -237,6 +240,13 @@ class AsyncLLM(EngineClient):
                 # Note: both OutputProcessor and EngineCore handle their
                 # own request cleanup based on finished.
                 finished = out.finished
+                #把流式的out返回给api_server
+                """""每次返回的是 :
+                Output 1: "Hello,"
+                Output 2: "Hello, how"
+                Output 3: "Hello, how can"
+                Final Output: "Hello, how can I help you?"
+                """""
                 yield out
 
         # If the request is disconnected by the client, the

@@ -219,7 +219,7 @@ def get_adapter_absolute_path(lora_path: str) -> str:
         return os.path.abspath(lora_path)
 
     # If the path does not exist locally, assume it's a Hugging Face repo.
-    try:
+    try:#这是一个同步多线程下载，从HG下载
         local_snapshot_path = huggingface_hub.snapshot_download(
             repo_id=lora_path)
     except (HfHubHTTPError, RepositoryNotFoundError, EntryNotFoundError,

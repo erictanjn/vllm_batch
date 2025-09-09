@@ -1045,7 +1045,6 @@ class ModelConfig:
 
 class CacheConfig:
     """Configuration for the KV cache.
-
     Args:
         block_size: Size of a cache block in number of tokens.
         gpu_memory_utilization: Fraction of GPU memory to use for the

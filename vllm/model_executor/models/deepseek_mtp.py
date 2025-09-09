@@ -144,7 +144,11 @@ class DeepSeekMultiTokenPredictor(nn.Module):
                                        sampling_metadata)
         return logits
 
-
+#主模型：由DeepseekV2处理常规的单步生成。
+#MTP模块：仅在 Speculative Decoding 阶段激活，负责单步多token预测，是专门负责MTP的独立模块，与主模型协同工作
+#这里只是最后那一层block，对每个spec_step_idx根据映射走自己对应的那一层block
+#通过 num_nextn_predict_layers 定义独立的 MTP 层（如 4 层），与主模型解耦。
+#主模型的最后一层输出作为 MTP 的初始输入（previous_hidden_states），后续计算以及采样完全由 MTP 层完成。
 class DeepSeekMTP(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -205,6 +209,17 @@ class DeepSeekMTP(nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
+            #loaded_weight从远端拉去mtp参数的时候，已经是分num_nextn_predict_layers的了，在这里根据name映射属于哪个spec_layer
+            #比如num_hidden_layers=32，num_nextn_predict_layers=4，在这里把这4层参数load到显存作为mtp模型的参数
+            #那么spec_layer=32,33,34,35，name=model.layers.32.mtp_block.attn.c_attn.weight
+            #那么spec_layer=33, name=model.layers.33.mtp_block.attn.c_attn.weight
+            #那么spec_layer=34, name=model.layers.34.mtp_block.attn.c_attn.weight
+            #那么spec_layer=35, name=model.layers.35.mtp_block.attn.c_attn.weight
+            #每个spec_layer都有一个mtp_block，其实就是一个transformer block，大家共享前面所有的transformer block，最后一个不同
+            #最后一个output head也是共享的
+            #推理的时候，前面的层走正常的deepseek模型，最后一层根据spec_step_idx走mtp模型根据映射走对应的最后一个block
+            #采样的时候也走mtp模型，根据映射走对应的最后一个block
+            #所以在draft model runner里对每个spec_step_idx 单独调用mtp模型做推理(forward)，logits计算(compute_logits)和采样(sample)
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is None:
                 continue

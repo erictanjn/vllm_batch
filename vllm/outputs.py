@@ -167,6 +167,7 @@ class RequestOutput:
         )
 
     def add(self, next_output: "RequestOutput") -> None:
+        #把多个RequestOutput合并成一个，即把生成的多个token拼起来
         """Merge subsequent RequestOutput into this one"""
 
         self.prompt = next_output.prompt

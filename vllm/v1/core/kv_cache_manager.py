@@ -324,10 +324,20 @@ class KVCacheManager:
         Returns:
             int: The number of common prefix blocks.
         """
+        #计算整个running队列中所有req的公共前缀block数
+        """""
+        req0: A B C D
+        req1: A B F S
+        req2: A B R S
+        ans:2 A B
+        
+        """""
         assert request.status == RequestStatus.RUNNING
         blocks = self.req_to_blocks[request.request_id]
         num_common_blocks = 0
         for block in blocks:
+            #这个block被引用次数如果=running队列中req数量，说明这个block大家都有
+            #因为blocks从前往后遍历，所以公共block数+1
             if block.ref_cnt == num_running_requests:
                 num_common_blocks += 1
             else:

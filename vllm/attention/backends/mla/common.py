@@ -34,7 +34,7 @@ H           hidden size
 N           number of attention heads
 Lq          latent dimension for Q              1536 in DSV3
 Lkv         latent dimension for K/V            512 in DSV3
-P           nope dimension, no rope.            128 in DSV3
+P           nope dimension, no rope.            128 in DSV3 每个头的h
 R           rope dimension, goes through rope.  64 in DSV3
 V           V head dim.                         128 in DSV3
 
@@ -59,43 +59,51 @@ W_KR        project h_t to k_pe                 shape [H, N * R]
 W_UV        project kv_c to v                   shape [Lkv, N * V]
 W_O         project v to h_t                    shape [N * V, H]
 
-
+这个实现是DS那篇论文那张图的实现
 ## Compute Friendly Approach (i.e. "_forward_prefill"):
 
 q_c      = h_t @ W_DQ
-q_nope   = (q_c @ W_UQ).view(Sq, N, P)
-q_pe     = RoPE(q_c @ W_QR).view(Sq, N, R)
+q_nope   = (q_c @ W_UQ).view(Sq, N, P) 不rope的q Q1
+q_pe     = RoPE(q_c @ W_QR).view(Sq, N, R) 不存 现算 Q2'
 new_kv_c = h_t @ W_DKV
 new_k_pe = RoPE(h_t @ W_KR)
-kv_c     = torch.cat([new_kv_c, cache_kv_c], dim=0)
-k_pe     = torch.cat([new_k_pe, cache_k_pe], dim=0)
-k_nope   = (kv_c @ W_UK).view(Skv, N, P)
-v        = (kv_c @ W_UV).view(Skv, N, V)
+kv_c     = torch.cat([new_kv_c, cache_kv_c], dim=0)把新h_t生成的new_kv_c和旧cache_kv_c拼起来
+k_pe     = torch.cat([new_k_pe, cache_k_pe], dim=0)把新h_t生成的new_k_pe和旧cache_k_pe拼起来 K2'
+k_nope   = (kv_c @ W_UK).view(Skv, N, P) K1 不旋转的K只由Ckv缓存得到
+v        = (kv_c @ W_UV).view(Skv, N, V) V
 
-// MHA with QK headdim = P + R
+// MHA with QK headdim = P + R  
 //           V headdim = V
 //      spda_o shape [Sq, N, V]
 spda_o = scaled_dot_product_attention(
-    torch.cat([q_nope, q_pe], dim=-1),
-    torch.cat([k_nope, k_pe.unsqueeze(1).expand(-1, N, -1)], dim=-1),
-    v
+    torch.cat([q_nope, q_pe], dim=-1), Q1拼Q2' -> Q(Sq, N, P+R)
+    torch.cat([k_nope, k_pe.unsqueeze(1).expand(-1, N, -1)], dim=-1), K1拼K2' -> K (Skv, N, P+R)
+    v V
 ) 
 return spda_o @ W_O
+QK维度是P+R,V是V(P)，二者不同，这样是可以的，因为矩阵运算Q@K，这俩维度相同就可以，二者headdim抵消
+得到attention矩阵[N,Sq,Skv],QK先把N提取出来(N个头)，然后后面的二维矩阵相乘
+再乘以V[Skv，N，V] 
+结果是[N，Sq,V]
 
 NOTE: in the actual code, 
     `kv_b_proj` is [W_UK; W_UV] concatnated per head
     `q_b_proj` is [W_UQ; W_QR] concatnated per head
     `out_proj` is W_O
 
+这里没考虑矩阵吸收，直接就是把Q1Q2' K1K2'拼起来，然后计算过程中先得到原生K Q V再用MHA
+这种实现会消耗比较多显存，但是这里主要考虑用空间换计算，为了计算速度
 
 ## Data-Movement Friendly Approach (i.e. "_forward_decode"):
 
 Ahead of time, compute:
 
+einsum实现矩阵吸收
 % this projects from q_c to [Sq, N * Lkv]
 W_UQ_UK = einsum("qnp,knp -> qnk"
                      W_UQ.view(Lq, N, P), W_UK.view(Lkv, N, P)
                 ).view(Lkv, N * Lkv)
+把W_UQ和W_UK按照特定方式乘起来变成一个矩阵
 % this projects from attn output [Sq, N * Lkv] to [Sq, H]
 W_UV_O  = einsum("knv,nvh -> nkh"
                      W_UV.view(Lkv, N, V), W_O.view(N, V, H)
@@ -104,13 +112,13 @@ W_UV_O  = einsum("knv,nvh -> nkh"
 Runtime
 q_c      = h_t @ W_DQ
 q_latent = q_c @ W_UQ_UK.view(Sq, N, Lkv)
-q_pe     = RoPE(q_c @ W_QR).view(Sq, N, R)
-new_kv_c = h_t @ W_DKV
+q_pe     = RoPE(q_c @ W_QR).view(Sq, N, R) 
+new_kv_c = h_t @ W_DKV 
 new_k_pe = RoPE(h_t @ W_KR)
-kv_c     = torch.cat([new_kv_c, cache_kv_c], dim=0)
-k_pe     = torch.cat([new_k_pe, cache_k_pe], dim=0)
+kv_c     = torch.cat([new_kv_c, cache_kv_c], dim=0) 把生成的新ckv和旧cache_kv_c拼起来
+k_pe     = torch.cat([new_k_pe, cache_k_pe], dim=0) 把新k生成的new_k_pe和旧cache_k_pe拼起来
 
-// MQA with QK headdim = Lkv + R
+// MQA with QK headdim = Lkv + R 
 //           V headdim = Lkv
 //      spda_o shape [Sq, N, Lkv]
 // NOTE: this is less compute-friendly since Lkv > P
@@ -121,6 +129,13 @@ spda_o = scaled_dot_product_attention(
     kv_c
 )
 return spda_o.reshape(-1, N * Lkv) @ W_UV_O
+这里考虑了矩阵吸收，有两个融合矩阵 W_UQ_UK和W_UV_O
+因为使用了矩阵融合，所以在计算过程中，并不像上面prefill把Q K V在计算中要先复原到h维度，一直在Lkv维度计算，做到了真的减少显存
+
+
+上面prefill没有做任何优化，随着后面kv越来越大，如果要先得到K[Skv, N, P+R],Skv太大，计算会oom
+所以也得考虑空间，把attn计算用TP拆到多张卡上，搞了一个chunked__mla_prefill，一个chunked是一个TP rank
+把prefill计算切分成MCC份，每次只计算一部分
 
 
 ## Chunked Prefill
@@ -142,25 +157,12 @@ MCC        Max chunk of context to process per iter, computed dynamically,
            used to bound the memory usage
 
 q_c        = h_t @ W_DQ
-q_nope     = (q_c @ W_UQ).view(Sq, N, P)
-q_pe       = RoPE(q_c @ W_QR).view(Sq, N, R)
+q_nope     = (q_c @ W_UQ).view(Sq, N, P) 不rope的q Q1
+q_pe       = RoPE(q_c @ W_QR).view(Sq, N, R) 不存 现算 Q2'
 new_kv_c   = h_t @ W_DKV
 new_k_pe   = RoPE(h_t @ W_KR)
 new_k_nope = (new_kv_c @ W_UK).view(Sq, N, P)
-new_v      = (new_kv_c @ W_UV).view(Sq, N, V)
 
-// MHA between queries and new KV
-//     with QK headdim = P + R
-//           V headdim = V
-//    curr_o   shape [Sq, N, V]
-//    curr_lse shape [N, Sq], this is just order FA returns
-curr_o, curr_lse = scaled_dot_product_attention(
-    torch.cat([q_nope, q_pe], dim=-1),
-    torch.cat([new_k_nope, new_k_pe.unsqueeze(1).expand(-1, N, -1)], dim=-1),
-    new_v,
-    casual=True,
-    return_softmax_lse=True
-) 
 
 // Compute attention with the already existing context
 for chunk_idx in range(cdiv(C, MCC)):
@@ -173,7 +175,7 @@ for chunk_idx in range(cdiv(C, MCC)):
     cache_v_chunk      = (cache_kv_c_chunk @ W_UV).view(-1, N, V)
     
     chunk_o, chunk_lse = scaled_dot_product_attention(
-        torch.cat([q_nope, q_pe], dim=-1),
+        torch.cat([q_nope, q_pe], dim=-1),  (Sq, N, P+R) Sq在decode不会太长，不需要切分 
         torch.cat([cache_k_nope_chunk, 
                    cache_k_pe_chunk.unsqueeze(1).expand(-1, N, -1)], 
                    dim=-1),
@@ -190,6 +192,24 @@ for chunk_idx in range(cdiv(C, MCC)):
     )
 
 return curr_o @ W_O
+
+decode实现了矩阵融合
+prefill实现了chunked，这里的chunked是切kv
+
+
+
+// MHA between queries and new KV
+//     with QK headdim = P + R
+//           V headdim = V
+//    curr_o   shape [Sq, N, V]
+//    curr_lse shape [N, Sq], this is just order FA returns
+curr_o, curr_lse = scaled_dot_product_attention(
+    torch.cat([q_nope, q_pe], dim=-1), Q1拼Q2' -> Q(Sq, N, P+R)
+    torch.cat([new_k_nope, new_k_pe.unsqueeze(1).expand(-1, N, -1)], dim=-1),
+    new_v,
+    casual=True,
+    return_softmax_lse=True
+) 
 """
 
 import functools
@@ -503,6 +523,7 @@ class MLACommonMetadata(AttentionMetadata):
     # 2nd dimensions are padded up to max_blocks_per_seq if it is cuda-graph
     # captured.
     block_tables: Optional[torch.Tensor]
+    #每一行是一个seq 即一个request整个context的kv seq0的多个token分别存在block 0,1,2
 
     # Maximum query length in the batch.
     max_query_len: Optional[int] = None
@@ -566,6 +587,7 @@ class MLACommonMetadata(AttentionMetadata):
                         self.slot_mapping[:self.num_prefill_tokens])
         seq_lens = (None if self.seq_lens is None else
                     self.seq_lens[:self.num_prefills])
+        #num_prefills是当前批次请求的个数
         seq_lens_tensor = (None if self.seq_lens_tensor is None else
                            self.seq_lens_tensor[:self.num_prefills])
         seq_start_loc = (None if self.seq_start_loc is None else
@@ -1033,7 +1055,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
         # q_proj should be q_b_proj if q_lora_rank is not None, but from an
         # attention backend perspective we rely on the layer to pass in the
         # correct matrix
-        q_proj: ColumnParallelLinear,
+        q_proj: ColumnParallelLinear, #对应Wq 支持TP用ColumnParallelLinear
         kv_b_proj: ColumnParallelLinear,
         o_proj: RowParallelLinear,
     ) -> None:
@@ -1068,8 +1090,11 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
             self.flash_attn_varlen_func = \
                 functools.partial(flash_attn_varlen_func,
                                   fa_version=self.vllm_flash_attn_version)
-
+            
+    #这个函数用来使用融合后的矩阵，完成x@融合矩阵
+    #矩阵的融合的过程在process_weights_after_loading预先执行
     def _v_up_proj_and_o_proj(self, x):
+         #开启了预处理执行x@W_UV_O，否则计算过程中执行W_UV
         if envs.VLLM_MLA_PERFORM_MATRIX_ABSORPTION:
             if is_fp8(self.W_UV_O):
                 output_parallel = self.fp8_linear_generic.apply(
@@ -1085,11 +1110,13 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
                 output = output_parallel
             return output
         else:
+            #不预处理的话，atten_out先和W_UV运算，再和o_proj计算
             x = torch.einsum("bnl,lnv->bnv", x, self.W_UV)
             return self.o_proj(x.reshape(-1,
                                          self.num_heads * self.v_head_dim))[0]
 
     def _q_proj_and_k_up_proj(self, x):
+        #开启了预处理执行x@W_Q_UK，否则计算过程中执行W_UK
         if envs.VLLM_MLA_PERFORM_MATRIX_ABSORPTION:
             if is_fp8(self.W_Q_UK):
                 return self.fp8_linear_generic.apply(
@@ -1104,7 +1131,10 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
                 .view(-1, self.num_heads, self.qk_nope_head_dim)
             return torch.einsum("bnp,lnp->bnl", x, self.W_UK)\
                 .view(-1, self.num_heads, self.kv_lora_rank)
-
+        
+    #在加载权重后对权重的处理流程，这里做了矩阵吸收的操作，把矩阵吸收的矩阵准备好
+    #其实就两个矩阵，W_Q_UK和W_UV_O
+    #无论prefill decode部署，只要开启了矩阵吸收，都会走这里处理
     def process_weights_after_loading(self, act_dtype: torch.dtype):
 
         # TODO(lucas) This is very gross, we need a more wide scale refactor of
@@ -1185,7 +1215,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
             self.num_heads,
             self.qk_nope_head_dim + self.v_head_dim,
         )
-
+        #从kv_b_proj_weight中分出来的unrope K部分和unrope V部分
         W_UK, W_UV = kv_b_proj_weight.split(
             [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
 
@@ -1196,6 +1226,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
         # q_lora_rank is None, the latter otherwise. From the Attention backend
         # perspective though we call these both W_Q and rely on the layer
         # to pass in the correct matrix
+        #Wq unrope部分
         W_Q = q_proj_weight[..., :self.qk_nope_head_dim]
         self.W_QR = q_proj_weight[..., self.qk_nope_head_dim:]\
             .flatten(start_dim=1).contiguous()
@@ -1231,6 +1262,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
             # latter otherwise
             # basically if q_lora_rank is none we are absorbing into q_proj
             # instead of UQ
+            #融合矩阵W_Q_UK
             W_Q_UK = torch.einsum("qnd,lnd -> qnl", W_Q, W_UK)\
                 .flatten(start_dim=1).contiguous()
 
@@ -1248,6 +1280,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
 
             W_O = get_and_maybe_dequant_weights(self.o_proj)\
                 .view(-1, self.num_heads, self.v_head_dim)
+            #融合矩阵W_UV_O
             W_UV_O = torch.einsum("lnd,hnd -> nlh", W_UV, W_O)\
                 .flatten(start_dim=0, end_dim=1).contiguous()
 
@@ -1273,121 +1306,102 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
             self.W_UK = W_UK
             self.W_Q = W_Q.flatten(start_dim=1)
 
-    def _compute_prefill_context(
+    def forward(
         self,
-        q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-    ):
-        prefill_metadata = attn_metadata.prefill_metadata
-        assert prefill_metadata is not None
-        assert prefill_metadata.context_chunk_seq_tot is not None
-        assert prefill_metadata.context_chunk_cu_seq_lens is not None
-        assert prefill_metadata.context_chunk_starts is not None
-        assert prefill_metadata.context_chunk_max_seq_lens is not None
-        assert prefill_metadata.context_lens_tensor is not None
+        layer: AttentionLayer,
+        hidden_states_or_q_c: torch.Tensor,  # query in unified attn
+        k_c_normed: torch.Tensor,  # key in unified attn
+        k_pe: torch.Tensor,  # value in unified attn
+        kv_cache: torch.Tensor,
+        attn_metadata: T,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if output is not None:
+            raise NotImplementedError(
+                "output is not yet supported for MLAImplBase")
 
-        output = None
-        iters = len(prefill_metadata.context_chunk_seq_tot)
-
-        # Fetch from attn_metadata directly, since it late bound by
-        # MLAAttentionState, grabbing it directly `attn_metadata` can avoid
-        # any weirdness around prefill_metadata caching
-        assert attn_metadata.context_chunk_workspace is not None
-        workspace = attn_metadata.context_chunk_workspace
-
-        for i in range(iters):
-            toks = prefill_metadata.context_chunk_seq_tot[i]
-
-            ops.gather_cache(
-                src_cache=kv_c_and_k_pe_cache,
-                dst=workspace,
-                block_table=prefill_metadata.block_tables,
-                cu_seq_lens=prefill_metadata.context_chunk_cu_seq_lens[i],
-                batch_size=prefill_metadata.num_prefills,
-                seq_starts=prefill_metadata.context_chunk_starts[i],
+        if attn_metadata.is_profile_run and \
+            attn_metadata.context_chunk_workspace is not None:
+            # During the profile run try to simulate to worse case output size
+            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
+            # since this can be large
+            _ = torch.empty(
+                (attn_metadata.context_chunk_workspace.shape[0],
+                 self.num_heads, self.qk_nope_head_dim + self.v_head_dim),
+                device=k_c_normed.device,
+                dtype=k_c_normed.dtype,
             )
 
-            kv_c_normed = workspace[:toks]\
-                [..., :self.kv_lora_rank]
-            k_pe = workspace[:toks]\
-                [..., self.kv_lora_rank:].unsqueeze(1)
+        has_decode = attn_metadata.decode_metadata is not None
+        has_prefill = attn_metadata.prefill_metadata is not None
 
-            kv_nope = self.kv_b_proj(kv_c_normed)[0].view( \
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
-            k_nope, v = kv_nope\
-                .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        # Restore head dim (for rotary embedding)
+        k_pe = k_pe.unsqueeze(1)
+        assert hasattr(attn_metadata, "input_positions")
+        
+        #一个batch既有decode又有prefill，这里把二者的输入分开，分别调用不同的计算逻辑
+        #前num_prefill_tokens个都是prefill，后面的是decode
+        num_prefill_tokens: int = attn_metadata.num_prefill_tokens
 
-            k = torch.cat((k_nope, k_pe.expand((*k_nope.shape[:-1], -1))),
-                          dim=-1)
+        decode_hs_or_q_c = hidden_states_or_q_c[num_prefill_tokens:] 
+        decode_k_pe = k_pe[num_prefill_tokens:]
+        decode_input_positions = \
+            attn_metadata.input_positions[num_prefill_tokens:]
 
-            # For MLA the v head dim is smaller than qk head dim so we pad
-            # out v with 0s to match the qk head dim
-            v_padded = torch.nn.functional.pad(v,
-                                               [0, q.shape[-1] - v.shape[-1]],
-                                               value=0)
+        prefill_hs_or_q_c = hidden_states_or_q_c[:num_prefill_tokens]
+        prefill_k_pe = k_pe[:num_prefill_tokens]
+        prefill_input_positions = \
+            attn_metadata.input_positions[:num_prefill_tokens]
+        prefill_k_c_normed = k_c_normed[:num_prefill_tokens]
 
-            if is_hip and envs.VLLM_USE_TRITON_FLASH_ATTN:
-                attn_output, attn_softmax_lse = self.triton_fa_func(
-                    q,
-                    k,
-                    v_padded,
-                    None,
-                    prefill_metadata.query_start_loc,
-                    prefill_metadata.context_chunk_cu_seq_lens[i],
-                    prefill_metadata.max_query_len,
-                    prefill_metadata.context_chunk_max_seq_lens[i],
-                    False,  # causal
-                    self.scale,
-                    None,  # attn_mask is None unless applying ALiBi mask
-                )
-            elif is_vllm_fa:
-                attn_output, attn_softmax_lse = self.flash_attn_varlen_func(
-                    q=q,
-                    k=k,
-                    v=v_padded,
-                    cu_seqlens_q=prefill_metadata.query_start_loc,
-                    cu_seqlens_k=prefill_metadata.context_chunk_cu_seq_lens[i],
-                    max_seqlen_q=prefill_metadata.max_query_len,
-                    max_seqlen_k=prefill_metadata.
-                    context_chunk_max_seq_lens[i],
-                    softmax_scale=self.scale,
-                    causal=False,  # Context is unmasked
-                    return_softmax_lse=True,
-                )
-            else:
-                attn_output, attn_softmax_lse, _ = self.flash_attn_varlen_func(
-                    q=q,
-                    k=k,
-                    v=v_padded,
-                    cu_seqlens_q=prefill_metadata.query_start_loc,
-                    cu_seqlens_k=prefill_metadata.context_chunk_cu_seq_lens[i],
-                    max_seqlen_q=prefill_metadata.max_query_len,
-                    max_seqlen_k=prefill_metadata.
-                    context_chunk_max_seq_lens[i],
-                    softmax_scale=self.scale,
-                    causal=False,  # Context is unmasked
-                    return_attn_probs=True,
-                )
+        if has_decode:
+            #mla 把q矩阵和kup融合
+            decode_q_nope = self._q_proj_and_k_up_proj(decode_hs_or_q_c)
+            decode_q_pe = torch.matmul(decode_hs_or_q_c, self.W_QR)\
+                .view(-1, self.num_heads, self.qk_rope_head_dim)
+            decode_q_pe[...], decode_k_pe[...] = self.rotary_emb(
+                decode_input_positions, decode_q_pe, decode_k_pe)
 
-            if output is None:
-                output = attn_output
-                output_lse = attn_softmax_lse
-            else:
-                output_tmp = torch.empty_like(output)
-                output_lse_tmp = torch.empty_like(output_lse)
-                merge_attn_states(
-                    output=output_tmp,
-                    output_lse=output_lse_tmp,
-                    prefix_output=output,
-                    prefix_lse=output_lse,
-                    suffix_output=attn_output,
-                    suffix_lse=attn_softmax_lse,
-                )
-                output = output_tmp
-                output_lse = output_lse_tmp
+        if has_prefill:
+            #prefill_q分两部分，前面是nope_q，后面是rope_q
+            #这里是在给prefill_q中rope_q部分rope
+            prefill_q = self.q_proj(prefill_hs_or_q_c)[0]\
+                .view(-1, self.num_heads, self.qk_head_dim)
+            prefill_q_pe = prefill_q[..., self.qk_nope_head_dim:]
+            #给q_pe和k_pe rope
+            prefill_q_pe[...], prefill_k_pe[...] = self.rotary_emb(
+                prefill_input_positions, prefill_q_pe, prefill_k_pe)
 
-        return output, output_lse
+        # write the latent and rope to kv cache
+        #把增量h计算得到的增量kv 存kv cache，在mla就是Ckv(k_c_normed)和K_pe(k_pe)
+        #这俩已经在DeepseekV2MLAAttention.forward算出来了
+        #这里给kv cache存的时候，不区分decode/prefill，因为decode和prefill用的都是这个kv cache
+        if kv_cache.numel() > 0:
+            ops.concat_and_cache_mla(
+                k_c_normed,
+                k_pe.squeeze(1),
+                kv_cache,
+                attn_metadata.slot_mapping.flatten(),
+                kv_cache_dtype=self.kv_cache_dtype,
+                scale=layer._k_scale,
+            )
+        #新建output输出在device上
+        output = torch.empty(attn_metadata.num_prefill_tokens +
+                             attn_metadata.num_decode_tokens,
+                             self.o_proj.output_size,
+                             device=hidden_states_or_q_c.device,
+                             dtype=hidden_states_or_q_c.dtype)
+        if has_prefill:
+            output[:num_prefill_tokens] = self._forward_prefill(
+                prefill_q, prefill_k_c_normed, prefill_k_pe, kv_cache,
+                attn_metadata)
+
+        if has_decode:#实现在集成该类的类 比如 triton_mla
+            output[num_prefill_tokens:] = self._forward_decode(
+                decode_q_nope, decode_q_pe, kv_cache, attn_metadata)
+
+        return output
+
 
     def _forward_prefill(
         self,
@@ -1433,9 +1447,11 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
             ## triton flash attention always return 2 objects
             if not has_context:
                 output = output[0]
-        elif is_vllm_fa:
+        elif is_vllm_fa:#这里直接调用flash_attention的后端
             output = self.flash_attn_varlen_func(
-                q=q,
+                #flash_attn_varlen_func是通用attention算子，主要优化计算速度
+                #这里面包括了softmax计算等，但不包括与o矩阵的点积
+                q=q,#这里的q k v是增量h得到的qkv，这里计算的只是当前query的attention 并没有使用context的kv cache
                 k=k,
                 v=v_padded,
                 cu_seqlens_q=prefill_metadata.query_start_loc,
@@ -1443,7 +1459,7 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
                 max_seqlen_q=prefill_metadata.max_prefill_seq_len,
                 max_seqlen_k=prefill_metadata.max_prefill_seq_len,
                 softmax_scale=self.scale,
-                causal=True,
+                causal=True,#这里计算的时候需要对增量kv采用mask，context不需要
                 return_softmax_lse=has_context,
             )
         else:
@@ -1463,12 +1479,17 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
         if has_context:
             # ROCm flash_attn_varlen_func will return 3 objects instead of 2
             suffix_output, suffix_lse, *rest = output
+            #分块attention计算的时候，只计算了分块的softmax，然后通过lse用来合并每块attention结果，得到全局softmax结果
+            #从而得到全局attention output结果
+            #这里如果有上下文，需要用增量q和context的存量kv计算attention
             context_output, context_lse = self._compute_prefill_context( \
                 q, kv_c_and_k_pe_cache, attn_metadata)
 
             output = torch.empty_like(suffix_output)
+            #把增量q对context全量kv的attention结果和增量q对增量kv(增量q得到的)的结果合并
             merge_attn_states(
                 output=output,
+                #把各个块的attention结果根据lse合并到output
                 prefix_output=context_output,
                 prefix_lse=context_lse,
                 suffix_output=suffix_output,
@@ -1479,8 +1500,131 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
         output = output\
             .view(-1, self.num_heads, q.shape[-1])[..., :v.shape[-1]]\
                 .reshape(-1, self.num_heads * v.shape[-1])
-
+        #flash_attn_varlen_func内部并没有实现@o矩阵，即只实现了qkv计算的融合，并不涉及与o的计算，需要在这里@o
         return self.o_proj(output)[0]
+
+
+    def _compute_prefill_context(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: MLACommonMetadata,
+    ):
+        prefill_metadata = attn_metadata.prefill_metadata
+        assert prefill_metadata is not None
+        assert prefill_metadata.context_chunk_seq_tot is not None
+        assert prefill_metadata.context_chunk_cu_seq_lens is not None
+        assert prefill_metadata.context_chunk_starts is not None
+        assert prefill_metadata.context_chunk_max_seq_lens is not None
+        assert prefill_metadata.context_lens_tensor is not None
+
+        output = None
+        iters = len(prefill_metadata.context_chunk_seq_tot)
+
+        # Fetch from attn_metadata directly, since it late bound by
+        # MLAAttentionState, grabbing it directly `attn_metadata` can avoid
+        # any weirdness around prefill_metadata caching
+        assert attn_metadata.context_chunk_workspace is not None
+        workspace = attn_metadata.context_chunk_workspace
+
+        for i in range(iters):
+             #把kvcache分为多个块,加载其中一块，防止kv太大
+             #对kv的分块实现在了Python层
+            toks = prefill_metadata.context_chunk_seq_tot[i]
+
+            ops.gather_cache(#用block表加载kv cache到工作区，mla kv存的是ckv和k_pe
+                src_cache=kv_c_and_k_pe_cache,
+                dst=workspace,
+                block_table=prefill_metadata.block_tables,
+                cu_seq_lens=prefill_metadata.context_chunk_cu_seq_lens[i],
+                batch_size=prefill_metadata.num_prefills,
+                seq_starts=prefill_metadata.context_chunk_starts[i],
+            )
+            #把kv cache中得到存量kv(ckv和k_pe)，然后喂给attention()
+            #这里k v_padded的格式和_forward_prefill的k v_padded一样
+            #但是前者是从存量kv得到的，后者是从增量h得到的
+            kv_c_normed = workspace[:toks]\
+                [..., :self.kv_lora_rank]
+            k_pe = workspace[:toks]\
+                [..., self.kv_lora_rank:].unsqueeze(1)
+
+            kv_nope = self.kv_b_proj(kv_c_normed)[0].view( \
+                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
+            k_nope, v = kv_nope\
+                .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+
+            k = torch.cat((k_nope, k_pe.expand((*k_nope.shape[:-1], -1))),
+                          dim=-1)
+
+            # For MLA the v head dim is smaller than qk head dim so we pad
+            # out v with 0s to match the qk head dim
+            v_padded = torch.nn.functional.pad(v,
+                                               [0, q.shape[-1] - v.shape[-1]],
+                                               value=0)
+
+            if is_hip and envs.VLLM_USE_TRITON_FLASH_ATTN:
+                attn_output, attn_softmax_lse = self.triton_fa_func(
+                    q,
+                    k,
+                    v_padded,
+                    None,
+                    prefill_metadata.query_start_loc,
+                    prefill_metadata.context_chunk_cu_seq_lens[i],
+                    prefill_metadata.max_query_len,
+                    prefill_metadata.context_chunk_max_seq_lens[i],
+                    False,  # causal
+                    self.scale,
+                    None,  # attn_mask is None unless applying ALiBi mask
+                )
+            elif is_vllm_fa:
+                attn_output, attn_softmax_lse = self.flash_attn_varlen_func(
+                    q=q,#这个q依据是增量h得到的q，和_forward_prefill的flash_attn_varlen_func一样
+                    k=k,#kv选择context中的某一块，用增量q分别和context的kv切片计算attention,kv是从Ckv缓存切片得来的
+                    v=v_padded,
+                    cu_seqlens_q=prefill_metadata.query_start_loc,
+                    cu_seqlens_k=prefill_metadata.context_chunk_cu_seq_lens[i],
+                    max_seqlen_q=prefill_metadata.max_query_len,
+                    max_seqlen_k=prefill_metadata.
+                    context_chunk_max_seq_lens[i],
+                    softmax_scale=self.scale,
+                    causal=False,  # Context is unmasked
+                    #kv处理不需要mask，因为所有kv都能看到
+                    return_softmax_lse=True,
+                )
+            else:
+                attn_output, attn_softmax_lse, _ = self.flash_attn_varlen_func(
+                    q=q,
+                    k=k,
+                    v=v_padded,
+                    cu_seqlens_q=prefill_metadata.query_start_loc,
+                    cu_seqlens_k=prefill_metadata.context_chunk_cu_seq_lens[i],
+                    max_seqlen_q=prefill_metadata.max_query_len,
+                    max_seqlen_k=prefill_metadata.
+                    context_chunk_max_seq_lens[i],
+                    softmax_scale=self.scale,
+                    causal=False,  # Context is unmasked
+                    return_attn_probs=True,
+                )
+
+            if output is None:
+                output = attn_output
+                output_lse = attn_softmax_lse
+            else:#对kv分了块，对每一块合并output
+                output_tmp = torch.empty_like(output)
+                output_lse_tmp = torch.empty_like(output_lse)
+                merge_attn_states(
+                    output=output_tmp,
+                    output_lse=output_lse_tmp,
+                    prefix_output=output,
+                    prefix_lse=output_lse,
+                    suffix_output=attn_output,
+                    suffix_lse=attn_softmax_lse,
+                )
+                output = output_tmp
+                output_lse = output_lse_tmp
+        #这个output是增量q对全量kv的attention结果
+        return output, output_lse
+
 
     @abstractmethod
     def _forward_decode(
@@ -1491,90 +1635,3 @@ class MLACommonImpl(MLAAttentionImpl[T], Generic[T]):
         attn_metadata: T,
     ) -> torch.Tensor:
         raise NotImplementedError
-
-    def forward(
-        self,
-        layer: AttentionLayer,
-        hidden_states_or_q_c: torch.Tensor,  # query in unified attn
-        k_c_normed: torch.Tensor,  # key in unified attn
-        k_pe: torch.Tensor,  # value in unified attn
-        kv_cache: torch.Tensor,
-        attn_metadata: T,
-        output: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        if output is not None:
-            raise NotImplementedError(
-                "output is not yet supported for MLAImplBase")
-
-        if attn_metadata.is_profile_run and \
-            attn_metadata.context_chunk_workspace is not None:
-            # During the profile run try to simulate to worse case output size
-            # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (attn_metadata.context_chunk_workspace.shape[0],
-                 self.num_heads, self.qk_nope_head_dim + self.v_head_dim),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
-
-        has_decode = attn_metadata.decode_metadata is not None
-        has_prefill = attn_metadata.prefill_metadata is not None
-
-        # Restore head dim (for rotary embedding)
-        k_pe = k_pe.unsqueeze(1)
-        assert hasattr(attn_metadata, "input_positions")
-
-        num_prefill_tokens: int = attn_metadata.num_prefill_tokens
-
-        decode_hs_or_q_c = hidden_states_or_q_c[num_prefill_tokens:]
-        decode_k_pe = k_pe[num_prefill_tokens:]
-        decode_input_positions = \
-            attn_metadata.input_positions[num_prefill_tokens:]
-
-        prefill_hs_or_q_c = hidden_states_or_q_c[:num_prefill_tokens]
-        prefill_k_pe = k_pe[:num_prefill_tokens]
-        prefill_input_positions = \
-            attn_metadata.input_positions[:num_prefill_tokens]
-        prefill_k_c_normed = k_c_normed[:num_prefill_tokens]
-
-        if has_decode:
-            decode_q_nope = self._q_proj_and_k_up_proj(decode_hs_or_q_c)
-            decode_q_pe = torch.matmul(decode_hs_or_q_c, self.W_QR)\
-                .view(-1, self.num_heads, self.qk_rope_head_dim)
-            decode_q_pe[...], decode_k_pe[...] = self.rotary_emb(
-                decode_input_positions, decode_q_pe, decode_k_pe)
-
-        if has_prefill:
-            prefill_q = self.q_proj(prefill_hs_or_q_c)[0]\
-                .view(-1, self.num_heads, self.qk_head_dim)
-            prefill_q_pe = prefill_q[..., self.qk_nope_head_dim:]
-            prefill_q_pe[...], prefill_k_pe[...] = self.rotary_emb(
-                prefill_input_positions, prefill_q_pe, prefill_k_pe)
-
-        # write the latent and rope to kv cache
-        if kv_cache.numel() > 0:
-            ops.concat_and_cache_mla(
-                k_c_normed,
-                k_pe.squeeze(1),
-                kv_cache,
-                attn_metadata.slot_mapping.flatten(),
-                kv_cache_dtype=self.kv_cache_dtype,
-                scale=layer._k_scale,
-            )
-
-        output = torch.empty(attn_metadata.num_prefill_tokens +
-                             attn_metadata.num_decode_tokens,
-                             self.o_proj.output_size,
-                             device=hidden_states_or_q_c.device,
-                             dtype=hidden_states_or_q_c.dtype)
-        if has_prefill:
-            output[:num_prefill_tokens] = self._forward_prefill(
-                prefill_q, prefill_k_c_normed, prefill_k_pe, kv_cache,
-                attn_metadata)
-
-        if has_decode:
-            output[num_prefill_tokens:] = self._forward_decode(
-                decode_q_nope, decode_q_pe, kv_cache, attn_metadata)
-
-        return output

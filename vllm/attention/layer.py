@@ -116,6 +116,7 @@ class Attention(nn.Module):
         # During model initialization, the default dtype is set as the model
         # weight and activation dtype.
         dtype = torch.get_default_dtype()
+        #获取相应的attention后端，比如triton_att/flash_att/xformers/flash_mla
         attn_backend = get_attn_backend(head_size,
                                         dtype,
                                         kv_cache_dtype,
@@ -124,6 +125,7 @@ class Attention(nn.Module):
                                         blocksparse_params is not None,
                                         use_mla=use_mla)
         impl_cls = attn_backend.get_impl_cls()
+        #相应attention后端的实现方法
         self.impl = impl_cls(num_heads, head_size, scale, num_kv_heads,
                              alibi_slopes, sliding_window, kv_cache_dtype,
                              blocksparse_params, logits_soft_cap, attn_type,
@@ -148,6 +150,7 @@ class Attention(nn.Module):
         # use a placeholder kv cache tensor during init, which will be replaced
         # by bind_kv_cache
         # this variable will not be accessed if use_direct_call is True
+        #初始化kv cache，在mem
         self.kv_cache = [
             torch.tensor([]) for _ in range(get_current_vllm_config(
             ).parallel_config.pipeline_parallel_size)
@@ -178,10 +181,12 @@ class Attention(nn.Module):
         if self.calculate_kv_scales:
             attn_metadata = get_forward_context().attn_metadata
             if attn_metadata.enable_kv_scales_calculation:
+        #控制是否需要计算kv的缩放值，一般这个值用于给k v归一化，将k和v的值映射到一个特定的范围内。
                 self.calc_kv_scales(key, value)
         if self.use_output:
             output_shape = (output_shape
                             if output_shape is not None else query.shape)
+            #定义attention模块的output，shape和Q一样，位置是Q的device
             output = torch.empty(output_shape,
                                  dtype=query.dtype,
                                  device=query.device)
@@ -200,8 +205,10 @@ class Attention(nn.Module):
                 if value is not None:
                     value = value.view(-1, self.num_kv_heads, self.head_size)
             if self.use_direct_call:
+                #拿到本次前向的上下文，存一些中间结果
                 forward_context: ForwardContext = get_forward_context()
                 attn_metadata = forward_context.attn_metadata
+                #拿到本次推理需要的kv cache TODO谭健楠
                 self_kv_cache = self.kv_cache[forward_context.virtual_engine]
                 self.impl.forward(self,
                                   query,
@@ -225,6 +232,22 @@ class Attention(nn.Module):
                 return torch.ops.vllm.unified_attention(
                     query, key, value, self.layer_name)
 
+    """""
+    计算kv的缩放因子，并存入类中，以免后续使用
+
+    假设：
+    key = torch.tensor([1.0, -2.0, 3.0])
+    value = torch.tensor([-4.0, 5.0, -6.0])
+    self.k_range 和 self.v_range 都是 10.0。
+
+    那么：
+    torch.abs(key).max() 是 3.0，所以 self._k_scale 将是 3.0 / 10.0 = 0.3。
+    torch.abs(value).max() 是 6.0，所以 self._v_scale 将是 6.0 / 10.0 = 0.6。
+    则self._k_scale_float 将是 0.3
+    self._v_scale_float 将是 0.6
+    再将self.calculate_kv_scales 设置为 False。
+    这一轮forward缩放因子计算完成
+    """""
     def calc_kv_scales(self, key, value):
         self._k_scale.copy_(torch.abs(key).max() / self.k_range)
         self._v_scale.copy_(torch.abs(value).max() / self.v_range)

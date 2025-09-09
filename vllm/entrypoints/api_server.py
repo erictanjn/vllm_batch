@@ -60,9 +60,11 @@ async def _generate(request_dict: dict, raw_request: Request) -> Response:
     request_id = random_uuid()
 
     assert engine is not None
+    #调用async_llm.generate得到结果
     results_generator = engine.generate(prompt, sampling_params, request_id)
-
     # Streaming case
+    #这个函数把该req的结果(results_generator)流式返回
+    #这里直接通过迭代的方式访问results_generator中yield流式返回的output
     async def stream_results() -> AsyncGenerator[bytes, None]:
         async for request_output in results_generator:
             prompt = request_output.prompt
@@ -71,22 +73,24 @@ async def _generate(request_dict: dict, raw_request: Request) -> Response:
                 prompt + output.text for output in request_output.outputs
             ]
             ret = {"text": text_outputs}
+            #把中间结果使用yield流式返回，这样用户感受到的延迟更低
             yield (json.dumps(ret) + "\n").encode("utf-8")
 
     if stream:
         return StreamingResponse(stream_results())
 
     # Non-streaming case
+    #非流式，只把最终结果返回
     final_output = None
     try:
         async for request_output in results_generator:
-            final_output = request_output
-    except asyncio.CancelledError:
+            final_output = request_output#只保留最终结果
+    except asyncio.CancelledError:#如果用户取消了生成，那就不返回答案了
         return Response(status_code=499)
 
     assert final_output is not None
     prompt = final_output.prompt
-    assert prompt is not None
+    assert prompt is not None#把final_output里所有的token返回
     text_outputs = [prompt + output.text for output in final_output.outputs]
     ret = {"text": text_outputs}
     return JSONResponse(ret)

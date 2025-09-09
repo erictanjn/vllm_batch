@@ -22,7 +22,7 @@ class TritonMLABackend(MLACommonBackend):
     def get_impl_cls() -> Type["TritonMLAImpl"]:
         return TritonMLAImpl
 
-
+#用户代码会直接调用这里，decode重新实现了，但是prefill还是用common的
 class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
     def __init__(
@@ -70,6 +70,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: MLACommonMetadata,
     ) -> torch.Tensor:
+        #保证decode的时候，kv cache不为空
         assert kv_c_and_k_pe_cache.numel() > 0
 
         decode_meta = attn_metadata.decode_metadata
@@ -77,6 +78,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         B = q_nope.shape[0]
 
         q = torch.cat([q_nope, q_pe], dim=-1)
+        #定义output矩阵
         o = torch.zeros(B,
                         self.num_heads,
                         self.kv_lora_rank,
@@ -105,9 +107,10 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         PAGE_SIZE = kv_c_and_k_pe_cache.size(1)
 
         # Run MQA
+        #这里面qkv的计算以及softmax没有实现融合，这不是flashattention的实现
         decode_attention_fwd(q, kv_c_and_k_pe_cache, kv_c_cache, o,
                              decode_meta.block_tables,
                              decode_meta.seq_lens_tensor, attn_logits,
                              num_kv_splits, self.scale, PAGE_SIZE)
-
+        #up矩阵和o融合
         return self._v_up_proj_and_o_proj(o)

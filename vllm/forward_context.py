@@ -80,6 +80,8 @@ def set_forward_context(attn_metadata: Any,
                 batchsize = attn_metadata.num_input_tokens
         else:
             batchsize = num_tokens
+        #每个卡上只有自己负责的数据，自己的batchsize，这里在全局聚合获得别人负责哪些数据
+        #cu_tokens_across_dp_cpu见fusedmoe layer.py分析 存到上下文中
         num_tokens_across_dp = [0] * dp_size
         num_tokens_across_dp[dp_rank] = batchsize
         num_tokens_tensor = torch.tensor(num_tokens_across_dp,

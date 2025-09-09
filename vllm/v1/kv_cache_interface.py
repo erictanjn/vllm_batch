@@ -64,11 +64,12 @@ class FullAttentionSpec(KVCacheSpecBase):
     @property
     def type_id(self) -> str:
         return f"full_attention_{self.block_size}_{self.page_size_bytes}"
-
+#计算kv cache每个page的大小 mla只有一个kv 正常attention有2个
     @property
     def page_size_bytes(self) -> int:
         # For MLA we only store a single latent vector
         coef = 1 if self.use_mla else 2
+        #block_size是一个page的token数量
         return coef * self.block_size * self.num_kv_heads * self.head_size \
                 * get_dtype_size(self.dtype)
 

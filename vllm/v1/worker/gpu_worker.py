@@ -133,7 +133,7 @@ class Worker(WorkerBase):
             context = nullcontext()
         with context:
             self.model_runner.load_model()
-
+#计算当前GPU 可以被用来分配kv_cache的显存大小
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much 
@@ -150,12 +150,13 @@ class Worker(WorkerBase):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
+        #先获取当前GPU的总显存，然后执行一次前向计算(使用max_tokens作为输入)
         _, total_gpu_memory = torch.cuda.mem_get_info()
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
         self.model_runner.profile_run()
-
         free_gpu_memory, _ = torch.cuda.mem_get_info()
+
         # NOTE(woosuk): Here we assume that the other processes using the same
         # GPU did not change their memory usage during the profiling.
         assert self.init_gpu_memory > free_gpu_memory, (
@@ -165,20 +166,27 @@ class Worker(WorkerBase):
             "not properly cleaned up before initializing the vLLM instance.")
 
         # Get the peak memory allocation recorded by torch
+        # 得到被pytorch分配管理的 当前GPU的显存峰值使用量
         peak_memory = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
 
         # Check for any memory left around that may have been allocated on the
         # gpu outside of `torch`. NCCL operations, for example, can use a few
         # GB during a forward pass
+        #先把torch缓存的显存都释放掉，然后得到当前由torch分配的非cache显存 torch_allocated_bytes
         torch.cuda.empty_cache()
         torch_allocated_bytes = torch.cuda.memory_stats(
         )["allocated_bytes.all.current"]
+
+        #[1]是GPU总显存，[0]是GPU总剩余显存，二者相减得到GPU总共被使用的显存 total_allocated_bytes
         total_allocated_bytes = torch.cuda.mem_get_info(
         )[1] - torch.cuda.mem_get_info()[0]
+        #得到非torch分配的显存 non_torch_allocations
         non_torch_allocations = total_allocated_bytes - torch_allocated_bytes
         if non_torch_allocations > 0:
+            #峰值=torch分配的显存+非torch分配的显存
             peak_memory += non_torch_allocations
         available_kv_cache_memory = (
+            # 可用显存=总显存*显存利用率-峰值
             total_gpu_memory * self.cache_config.gpu_memory_utilization -
             peak_memory)
 
@@ -202,6 +210,7 @@ class Worker(WorkerBase):
         # warm up sizes that are not in cudagraph capture sizes,
         # but users still want to compile for better performance,
         # e.g. for the max-num-batched token size in chunked prefill.
+        #根据config中的compile_sizes进行模型预热,做graph录制
         warmup_sizes = self.vllm_config.compilation_config.compile_sizes.copy()
         if not self.model_config.enforce_eager:
             warmup_sizes = [

@@ -83,6 +83,9 @@ class EngineCore:
         # Batch queue for scheduled batches. This enables us to asynchronously
         # schedule and execute batches, and is required by pipeline parallelism
         # to eliminate pipeline bubbles.
+
+        #batch_queue_size是 pp_size 里面是tuple[Future[ModelRunnerOutput],SchedulerOutput]]
+        #用来索引每个minibatch的执行结果，每个minibatch同步直接返回一个Future，但里面的值后续异步使用时返回
         self.batch_queue_size = self.model_executor.max_concurrent_batches
         self.batch_queue: Optional[queue.Queue[tuple[Future[ModelRunnerOutput],
                                                      SchedulerOutput]]] = None
@@ -95,13 +98,49 @@ class EngineCore:
                               vllm_config: VllmConfig) -> tuple[int, int]:
         start = time.time()
 
-        # Get all kv cache needed by the model
+        """" Get all kv cache needed by the model
+        1、得到当前模型,各个worker的各个layer上,attn模块相关的kv cache元数据。
+        # kv_cache_specs:List[Dict[str, KVCacheSpec]],每一个dict对应一个worker的返回结果
+        #                - str:模型某一层的layer_name
+        #                - KVCacheSpec:该worker上、这一层layer的kv cache相关元信息
+        #                              包括 num_heads, head_size，dtype, use_mla等信息
+        #               （注意，这里仅记录元信息，没有实际执行kv cache的分配！）
+        # - 执行流程：【Executor.get_kv_cache_specs】
+        #           -> 【 MultiProcExecutor.collective_rpc 】：
+        #              Executor触发所有worker执行get_kv_cache_specs，并收集相关结果
+        #           -> 【 GPUModelRunner.get_kv_cache_specs 】：
+        #              Worker上的 ModelRunner 负责实际执行命令
+        #           -> 【 MultiProcExecutor.collective_rpc 】：
+        #              Executor收集各个workers上的结果
+        """
         kv_cache_specs = self.model_executor.get_kv_cache_specs()
 
+        """""
+        # Execute a forward pass with dummy inputs to profile the memory usage
+        # of the model.
+        2、profiling:模拟执行1次前向计算，输入是max_tokens,即单batch处理的最大token数
+        这时候即使input shape比较大，但不存在kv cache，统计一下各个worker上还有多少空间可以留给kv
+        每块卡上可分配给kv cache的显存=该卡总显存 * 用户设置的显存利用率 - fwd推理过程中的峰值显存 
+        
+        determine_available_memory会调用所有worker得到其available_memory
+        available_gpu_memory:List[float],每个元素代表一个worker(卡)的返回结果
+        然后取所有值的最小值返回
+        # """""
         # Profiles the peak memory usage of the model to determine how much
         # memory can be allocated for kv cache.
         available_gpu_memory = self.model_executor.determine_available_memory()
 
+        """""
+        在profiling结束后,我们既知道了“每张卡上可以分配给kv cache的显存”,
+        又知道了“在每张卡上,这个模型的每一层的kv cache元数据”,就可以计算出每张卡上可以分配多少个blocks
+
+        3、计算每块卡上的kv cache配置
+         kv_cache_configs:List[KVCacheConfig],包含每块gpu上的:
+         - num_blocks:可分配的block数量,floor(可用显存/单块缓存大小) 框架自己计算得到
+         - block_size:每block存的token的数量 可自己配置 
+         - cache_dtype:数据类型
+         - 等等
+        """""
         # Get the kv cache tensor size
         kv_cache_configs = get_kv_cache_configs(vllm_config, kv_cache_specs,
                                                 available_gpu_memory)
@@ -114,11 +153,16 @@ class EngineCore:
         num_cpu_blocks = 0
 
         # Initialize kv cache and warmup the execution
+        """"5、在各张卡上实际分配 KV cache（用0张量填充kv cache）
+        ModelRunner实际维护各张卡上的kv cache，它的形式是List[torch.tensor]，其中：
+        list中的各个元素表示各层layer，list中的元素按照layer的顺序排列好了。
+        每个torch.tensor的尺寸为：[num_blocks, block_size, num_kv_heads, head_size]
+        """""
         self.model_executor.initialize_from_config(kv_cache_configs)
-
         elapsed = time.time() - start
         logger.info(("init engine (profile, create kv cache, "
                      "warmup model) took %.2f seconds"), elapsed)
+        #v1当前不支持mem到显存的换入换出，只管理了显存上的kv，num_cpu_blocks=0
         return num_gpu_blocks, num_cpu_blocks
 
     def add_request(self, request: EngineCoreRequest):
@@ -149,17 +193,21 @@ class EngineCore:
         # (i.e. client-aborted vs stop criteria met).
         self.scheduler.finish_requests(request_ids,
                                        RequestStatus.FINISHED_ABORTED)
-
+        
+    #无论在线/离线，engine core每一轮真正生效的地方 同步串行完成调度和模型执行已经调度后处理
     def step(self) -> EngineCoreOutputs:
         """Schedule, execute, and make output."""
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
+        # 如果调度器中没有还有请求。
         if not self.scheduler.has_requests():
             return EngineCoreOutputs(
                 outputs=[],
                 scheduler_stats=self.scheduler.make_stats(),
             )
+        # 如果调度器中还有请求
+        # 1. 单步调度：确定要送哪些请求去做推理(SchedulerOutputs)
         scheduler_output = self.scheduler.schedule()
 
         # This case may occur when the only unfinished requests are
@@ -170,13 +218,18 @@ class EngineCore:
                 outputs=[],
                 scheduler_stats=self.scheduler.make_stats(),
             )
-
+        #模型执行 先把scheduler的调度结果(本轮需要处理的reqs)广播给workers，然后收集所有workers的答案返回
+        # 2. 执行单步推理(SchedulerOutputs -> ModelRunnerOutputs)
         output = self.model_executor.execute_model(scheduler_output)
+        # 3. 处理单步推理结果（ModelRunnerOutputs -> EngineCoreOutputs）
+        #汇总每个worker上模型执行结果，更新调度器状态
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, output)  # type: ignore
 
         return engine_core_outputs
 
+    #会不断尝试调度minibatch，最多pp_size个minibatch，因为queue的大小是pp_size，再大就full阻塞了
+    #如果有minibatch可以调度，就直接返回None，否则阻塞等待queue中第一个minibatch，返回其EngineCoreOutputs
     def step_with_batch_queue(self) -> Optional[EngineCoreOutputs]:
         """Schedule and execute batches with the batch queue.
         Note that if nothing to output in this step, None is returned.
@@ -192,32 +245,36 @@ class EngineCore:
         3. Update the scheduler from the output.
         """
         assert self.batch_queue is not None
-
         engine_core_outputs = None
         scheduler_output = None
         # If there are unscheduled requests and the job queue
         # is not full, schedule a new batch. Note that this is not blocking.
+        #把pp个minibatch launch到workers，每次只launch一个minibatch，直接返回一个Future
+        #并不是真正的答案，只是一个future，后续真的使用的时候用future.result()来同步获取答案
+        #存到batch_queue里面
         if (self.scheduler.get_num_unscheduled_requests() > 0
                 and not self.batch_queue.full()):
             scheduler_output = self.scheduler.schedule()
+            #本轮有reqs可以被调度
             if scheduler_output.total_num_scheduled_tokens > 0:
                 future = self.model_executor.execute_model(scheduler_output)
-                self.batch_queue.put_nowait(
+                self.batch_queue.put_nowait(#把调度结果存到batch_queue里面
                     (future, scheduler_output))  # type: ignore
 
         scheduled_batch = (scheduler_output is not None
                            and scheduler_output.total_num_scheduled_tokens > 0)
-
+        #如果本轮没有可调度的minibatch了，就一直阻塞等待第一个minibatch执行完
         # If no more requests can be scheduled and the job queue is not empty,
         # block until the first batch in the job queue is finished.
         if not scheduled_batch and not self.batch_queue.empty():
+            #使用future.result()阻塞读取第一个minibatch的结果
             future, scheduler_output = self.batch_queue.get_nowait()
             # Blocking until the first result is available.
             model_output = future.result()
             self.batch_queue.task_done()
+            #处理模型输出，更新调度器状态
             engine_core_outputs = self.scheduler.update_from_output(
                 scheduler_output, model_output)
-
         return engine_core_outputs
 
     def shutdown(self):
@@ -250,7 +307,7 @@ class EngineCore:
     def pin_lora(self, lora_id: int) -> bool:
         return self.model_executor.pin_lora(lora_id)
 
-
+#后端engine
 class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 
@@ -273,6 +330,7 @@ class EngineCoreProc(EngineCore):
         self.input_queue: queue.Queue[tuple[EngineCoreRequestType,
                                             Any]] = queue.Queue()
         self.output_queue: queue.Queue[EngineCoreOutputs] = queue.Queue()
+        #有两个单独线程，分别从input queue读取，和给output queue写
         threading.Thread(target=self.process_input_socket,
                          args=(input_path, ),
                          daemon=True).start()
@@ -325,27 +383,42 @@ class EngineCoreProc(EngineCore):
 
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
-
+        #触发一般的单步调度(同步/异步) / batch_queue调度(pp)
+        #step_fn是调度函数 单步调度走step() pp走step_with_batch_queue()
         step_fn = (self.step
                    if self.batch_queue is None else self.step_with_batch_queue)
 
         # Loop until process is sent a SIGINT or SIGTERM
-        while True:
+        #一直查看scheduler本身是不是有需要处理的任务，同时看input queue是不是有新的任务
+        while True:#死循环一直执行，尝试调度req
             # 1) Poll the input queue until there is work to do.
+            #当Scheduler中没有请求的时候
+            # 从input_queue中获取request数据(阻塞式取出)
+            # 阻塞取出：当input_queue为空，且不设置timeout的情况下，会持续等待直到可以从
+            # input_queue中取到请求
             while not self.scheduler.has_requests():
                 logger.debug("EngineCore busy loop waiting.")
+                # 处理请求，具体包括：
+                # 1、将请求包装成Request形式（EngineCoreRequest -> Request）
+                # 2、将请求添加进Scheduler的waiting队列中
                 req = self.input_queue.get()
                 self._handle_client_request(*req)
 
             # 2) Handle any new client requests.
+            # 当scheduler中有request，且input_queue也有request时
+            # 从input_queue中获取request数据（非阻塞式取出）。
+            # 非阻塞式取出：若input_queue为空，不会暂停线程，而是会直接抛出 queue.Empty 异常
+            # 确保不会阻塞在input_queue.get()上，保证scheduler中的request可以被及时处理
             while not self.input_queue.empty():
                 req = self.input_queue.get_nowait()
                 self._handle_client_request(*req)
 
             # 3) Step the engine core.
+            #调用step_fn()函数，执行模型的调度和前向计算。
             outputs = step_fn()
 
             # 4) Put EngineCoreOutputs into the output queue.
+            #将EngineCoreOutputs装入output_queue中
             if outputs is not None:
                 self.output_queue.put_nowait(outputs)
 

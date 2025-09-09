@@ -43,7 +43,7 @@ class ParentRequest:
 
     @classmethod
     def from_params(
-        cls,
+        cls,#指向当前类，而不像self指向实例
         request_id: str,
         params: Union[SamplingParams, PoolingParams],
     ) -> Optional['ParentRequest']:

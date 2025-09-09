@@ -232,6 +232,7 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
             # evicting any existing adapters.
             # This may cause the # of loaded lora adapters to very temporarily
             # exceed `--max-cpu-loras`.
+            #从本地dir或者HG加载lora参数
             lora = self._load_adapter(lora_request)
 
             # Loading succeeded, now check if we will exceed cache capacity and
@@ -247,5 +248,6 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
             # update its position in the caches
             loaded = self._adapter_manager.get_adapter(
                 lora_request.lora_int_id) is not None
+        #把相应的lora激活，即应用到base模型中
         self._adapter_manager.activate_adapter(lora_request.lora_int_id)
         return loaded

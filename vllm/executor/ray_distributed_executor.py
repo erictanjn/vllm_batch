@@ -204,7 +204,9 @@ class RayDistributedExecutor(DistributedExecutorBase):
                 placement_group_capture_child_tasks=True,
                 placement_group_bundle_index=bundle_id,
             )
-
+            #在这里使用ray把远端node上的worker进程拉起来
+            #后续需要worker执行什么使用self._run_workers()给worker指定要执行的方法
+            #worker是RayWorkerWrapper 其实就是WorkerWrapperBase
             if current_platform.ray_device_key == "GPU":
                 # NV+AMD GPUs, and Intel XPUs
                 worker = ray.remote(
@@ -388,6 +390,7 @@ class RayDistributedExecutor(DistributedExecutorBase):
                 or (rank % self.parallel_config.tensor_parallel_size == 0),
             )
             all_kwargs.append(kwargs)
+        #下面这三个调用是同步调用 先初始化worker 再初始化设备 再加载模型 串行的
         self._run_workers("init_worker", all_kwargs)
 
         self._run_workers("init_device")
@@ -458,7 +461,9 @@ class RayDistributedExecutor(DistributedExecutorBase):
         else:
             output = self.output_decoder.decode(outputs[0])
         return output
-
+    
+    #给worker发送func和data 该函数只用来做一些worker初始化等管控 
+    #worker的计算逻辑不使用该函数
     def _run_workers(
         self,
         method: Union[str, Callable],
@@ -550,6 +555,9 @@ class RayDistributedExecutor(DistributedExecutorBase):
                 "VLLM_USE_RAY_COMPILED_DAG_NCCL_CHANNEL is set. "
                 "Run `pip install ray[cgraph]` and check cupy installation.")
 
+    #构建job的运行dag 这里把worker间计算和通讯的逻辑都封装在dag内了 
+    #不会在运行中动态调用_run_workers给worker发送需要执行的func和数据
+    #但一些管控逻辑 比如初始化worker等还是会走_run_workers()
     def _compiled_ray_dag(self, enable_asyncio: bool):
         assert self.parallel_config.use_ray
         self._check_ray_cgraph_installation()
@@ -559,27 +567,24 @@ class RayDistributedExecutor(DistributedExecutorBase):
                     envs.VLLM_USE_RAY_COMPILED_DAG_NCCL_CHANNEL)
         logger.info("VLLM_USE_RAY_COMPILED_DAG_OVERLAP_COMM = %s",
                     envs.VLLM_USE_RAY_COMPILED_DAG_OVERLAP_COMM)
+        #input_data是SchedulerOutput
         with InputNode() as input_data:
             # Example DAG: PP=2, TP=4
-            #
-            # For V0:
-            # ExecuteModelRequest -> 0 -> (ExecuteModelReq, IntermediateTensors) -> 4 -> SamplerOutput   # noqa: E501
-            # ExecuteModelRequest -> 1 -> (ExecuteModelReq, IntermediateTensors) -> 5 -> SamplerOutput   # noqa: E501
-            # ExecuteModelRequest -> 2 -> (ExecuteModelReq, IntermediateTensors) -> 6 -> SamplerOutput   # noqa: E501
-            # ExecuteModelRequest -> 3 -> (ExecuteModelReq, IntermediateTensors) -> 7 -> SamplerOutput   # noqa: E501
-            #
             # For V1:
             # SchedulerOutput -> 0 -> (SchedulerOutput, IntermediateTensors) -> 4 -> ModelRunnerOutput   # noqa: E501
             # SchedulerOutput -> 1 -> (SchedulerOutput, IntermediateTensors) -> 5 -> ModelRunnerOutput   # noqa: E501
             # SchedulerOutput -> 2 -> (SchedulerOutput, IntermediateTensors) -> 6 -> ModelRunnerOutput   # noqa: E501
             # SchedulerOutput -> 3 -> (SchedulerOutput, IntermediateTensors) -> 7 -> ModelRunnerOutput   # noqa: E501
-
-            # All workers in the first TP group will take in the
-            # ExecuteModelRequest as input.
+            #input_data是SchedulerOutput
+            #初始化outputs是一个list, 给是pp[0] first_pp_rank 4个tp的worker准备input
+            #即创建4个一样的input_data 给4个tp worker 然后把各自的outputs发送给对应的worker
+            #然后tp worker各自执行自己的execute_model
+            #等到后面的pp worker，outputs就变成了前面pp worker处理的结果
             outputs = [input_data for _ in self.pp_tp_workers[0]]
             for pp_rank, tp_group in enumerate(self.pp_tp_workers):
                 # Each PP worker takes in the output of the previous PP worker,
                 # and the TP group executes in SPMD fashion.
+                #m每个worker收到前面worker的output 比如4收到0的 5收到1的等
                 if self.use_v1:
                     outputs = [
                         worker.execute_model_ray.
@@ -594,6 +599,8 @@ class RayDistributedExecutor(DistributedExecutorBase):
                     ]
 
                 last_pp_rank = len(self.pp_tp_workers) - 1
+                #这里指定pp中间结果用什么通信方式传输 用户可以用env指定使用nccl 否则使用auto
+                #ray会自动根据情况选择网络传输方式 同节点内使用共享内存 跨node使用nccl tcp等
                 if pp_rank < last_pp_rank:
                     # Specify how intermediate tensors should be passed
                     # between pp stages, no need to specify for the last
@@ -601,11 +608,13 @@ class RayDistributedExecutor(DistributedExecutorBase):
                     transport = "nccl" \
                         if envs.VLLM_USE_RAY_COMPILED_DAG_NCCL_CHANNEL \
                         else "auto"
+                    #outputs是DAGNode
                     outputs = [
                         output.with_tensor_transport(transport=transport)
                         for output in outputs
                     ]
-
+            #这里的outputs是一个list, 是pp[1] last_pp_rank 4个tp的worker各自得到的结果
+            #返回给executor 使用auto通信
             forward_dag = MultiOutputNode(outputs)
 
         return forward_dag.experimental_compile(

@@ -142,6 +142,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Lazy initialization
         # self.model: nn.Module  # Set after load_model
+        # worker自己的kv cache，本身就初始化在显存上
         self.kv_caches: list[torch.Tensor] = []
         # req_id -> (input_id -> encoder_output)
         self.encoder_cache: dict[str, dict[int, torch.Tensor]] = {}
@@ -938,6 +939,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and num_scheduled_tokens <= self.cudagraph_batch_sizes[-1]):
             # Use piecewise CUDA graphs.
             # Add padding to the batch size.
+            #对num_scheduled_tokens padding到之前录制的cudagraph_batch_size
             num_input_tokens = self.vllm_config.pad_for_cudagraph(
                 num_scheduled_tokens)
         else:
@@ -1072,6 +1074,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             spec_token_ids = self.generate_draft_token_ids(
                 valid_sampled_token_ids)
+            
+        #每个worker都会运行这段代码，来完成采样，并且只在pp的最后一层执行采样
+        #但只有driver_worker才会把结果返回给executor 见上一层调用
 
         return ModelRunnerOutput(
             req_ids=self.input_batch.req_ids,
@@ -1244,7 +1249,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     k: v[:num_tokens]
                     for k, v in self.intermediate_tensors.items()
                 })
-
+            #设置推理前的上下文
             with set_forward_context(None,
                                      self.vllm_config,
                                      num_tokens=num_tokens):
@@ -1295,6 +1300,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         return sampler_output
 
+    #模拟一次前向推理，构建profiling
     def profile_run(self) -> None:
         # Profile with multimodal encoder & encoder cache.
         # TODO: handle encoder-decoder models once we support them.
@@ -1388,7 +1394,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             # Cache the dummy encoder outputs.
             self.encoder_cache["tmp"] = dict(enumerate(dummy_encoder_outputs))
-
+        #输入数据shape为max_num_tokens，但都是0值
         hidden_states = self._dummy_run(self.max_num_tokens)
         if get_pp_group().is_last_rank:
             sampler_output = self._dummy_sampler_run(hidden_states)
@@ -1412,6 +1418,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
         # can reuse the memory pool allocated for the large shapes.
+         #根据config中的compile_sizes进行模型预热,做graph录制
         with graph_capture(device=self.device):
             for num_tokens in reversed(self.cudagraph_batch_sizes):
                 for _ in range(self.vllm_config.compilation_config.
@@ -1440,7 +1447,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "supported yet.")
 
         kv_caches: dict[str, torch.Tensor] = {}
-
+        #新建真正的kv cache张量到GPU上，即kv_caches
         for layer_name, layer_spec in kv_cache_config.kv_cache_spec.items():
             tensor_config = kv_cache_config.tensors[layer_name]
             assert tensor_config.size % layer_spec.page_size_bytes == 0
@@ -1455,12 +1462,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                                                     device=self.device)
             else:
                 raise NotImplementedError
-
+        #把kv_caches放到forward context里，使用也从这里拿
         bind_kv_cache(
             kv_caches,
             self.vllm_config.compilation_config.static_forward_context,
             self.kv_caches)
-
+    
+    #返回该worker负责的kv cache格式，从attention模块的meatadata中获取
+    #主要包括block size，num kv heads，head size，dtype，use_mla
     def get_kv_cache_spec(self) -> KVCacheSpec:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each
@@ -1469,7 +1478,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             KVCacheSpec: A dictionary mapping layer names to their KV cache
             format. Layers that do not need KV cache are not included.
         """
-
+        #static_forward_context map key是layer name，value是attention module的信息
         forward_ctx = self.vllm_config.compilation_config.static_forward_context
         block_size = self.vllm_config.cache_config.block_size
         use_mla = self.vllm_config.model_config.use_mla
@@ -1477,7 +1486,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for layer_name, attn_module in forward_ctx.items():
             if isinstance(attn_module, FusedMoE):
                 continue
-
+            #只看attention模块
             # TODO: Support other attention modules, e.g., sliding window,
             # cross-attention
             assert isinstance(attn_module, Attention)

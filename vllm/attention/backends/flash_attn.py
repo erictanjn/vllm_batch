@@ -150,6 +150,14 @@ class FlashAttentionMetadata(AttentionMetadata):
     max_query_len: Optional[int] = None
 
     # Max number of query tokens among request in the batch.
+    """一个batch中的所有请求，某个请求有最长query其query的长度
+    输入 = [
+            ["你好"],          # seq_len=1
+            ["欢迎", "来到"],   # seq_len=2
+            ["今天", "天气", "真好"]  # seq_len=3]
+    此时: 取最长序列的长度 
+        max_decode_query_len = 3 
+    """
     max_decode_query_len: Optional[int] = None
 
     # (batch_size + 1,). The cumulative subquery lengths of the sequences in
@@ -577,7 +585,7 @@ class FlashAttentionMetadataBuilder(
             use_cuda_graph=use_captured_graph,
         )
 
-
+#这个FlashAttention实现没有融合O矩阵的计算，只处理Q/K/V的计算
 class FlashAttentionImpl(AttentionImpl):
     """
     If the input tensors contain prompt tokens, the layout is as follows:
@@ -752,7 +760,8 @@ class FlashAttentionImpl(AttentionImpl):
 
                 key = key[:num_prefill_kv_tokens]
                 value = value[:num_prefill_kv_tokens]
-
+                #如果kvcache没有初始化，说明这是第一次请求，这时候把输入的增量qkv带入attention
+                #不用kv cache
                 flash_attn_varlen_func(
                     q=query,
                     k=key,
@@ -770,6 +779,8 @@ class FlashAttentionImpl(AttentionImpl):
                     fa_version=self.vllm_flash_attn_version,
                 )
             else:
+                #如果kvcache初始化了，说明这轮会话之前有请求，有kv，计算需要使用kv
+                #在MLACommonImpl中，已经把增量kv存入kvcache了，这里直接用
                 # prefix-enabled attention
                 assert attn_type == AttentionType.DECODER, (
                     "Only decoder-only models support prefix caching")
@@ -777,8 +788,8 @@ class FlashAttentionImpl(AttentionImpl):
                 max_seq_len = max(prefill_meta.seq_lens)
                 flash_attn_varlen_func(  # noqa
                     q=query,
-                    k=key_cache,
-                    v=value_cache,
+                    k=key_cache, #k cache
+                    v=value_cache,#v cache
                     cu_seqlens_q=prefill_meta.query_start_loc,
                     max_seqlen_q=prefill_meta.max_query_len,
                     seqused_k=prefill_meta.seq_lens_tensor,
@@ -800,6 +811,8 @@ class FlashAttentionImpl(AttentionImpl):
 
             assert decode_meta.max_decode_query_len is not None
             # use only for actual varlen decoding
+            #len(q)>1 说明是推测性解码，q长度不是1
+            #使用和prefill一样的attention后端flash_attn_varlen_func，使用kv cache
             if decode_meta.max_decode_query_len > 1:
                 assert attn_type == AttentionType.DECODER, (
                     "Only decoder-only models support max_decode_query_len > 1"
@@ -828,6 +841,7 @@ class FlashAttentionImpl(AttentionImpl):
                     _,
                     block_tables_arg,
                 ) = get_seq_len_block_table_args(decode_meta, False, attn_type)
+                #使用flash_attn_with_kvcache后端
                 flash_attn_with_kvcache(
                     q=decode_query.unsqueeze(1),
                     k_cache=key_cache,

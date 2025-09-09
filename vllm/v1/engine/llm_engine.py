@@ -30,7 +30,7 @@ logger = init_logger(__name__)
 
 _G = TypeVar("_G", bound=BaseTokenizerGroup, default=BaseTokenizerGroup)
 
-
+#离线engine
 class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
 
@@ -66,18 +66,22 @@ class LLMEngine:
         self.tokenizer.ping()
 
         # Processor (convert Inputs --> EngineCoreRequests)
+        #主要用来把input转换成给EngineCore的request
         self.processor = Processor(vllm_config=vllm_config,
                                    tokenizer=self.tokenizer,
                                    input_registry=input_registry,
                                    mm_registry=mm_registry)
 
         # OutputProcessor (convert EngineCoreOutputs --> RequestOutput).
+        # 这一步也是需要分词的
         self.output_processor = OutputProcessor(self.tokenizer,
                                                 log_stats=False)
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
+        #推理核心
         self.engine_core = EngineCoreClient.make_client(
             multiprocess_mode=multiprocess_mode,
+            #生成同步的实现 SyncMPClient 给离线使用
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
@@ -142,9 +146,9 @@ class LLMEngine:
 
     def add_request(
         self,
-        request_id: str,
-        prompt: PromptType,
-        params: Union[SamplingParams, PoolingParams],
+        request_id: str,#每个请求唯一id | parent request
+        prompt: PromptType,#prompt str文字版 | parent request
+        params: Union[SamplingParams, PoolingParams],#采样参数 温度 topk等
         arrival_time: Optional[float] = None,
         lora_request: Optional[LoRARequest] = None,
         trace_headers: Optional[Mapping[str, str]] = None,
@@ -152,13 +156,19 @@ class LLMEngine:
         priority: int = 0,
     ) -> None:
         # 1) Fan out child requests (for n>1)
+        #这里返回一个新req实例作为parent req
         parent_req = ParentRequest.from_params(request_id, params)
+        #params.n是对一个prompt生成n个output 表达一个prompt - n个输出这种情况 比如spec_size=n
+        #在这里会为这个parent生成n个child request
         n = params.n if isinstance(params, SamplingParams) else 1
         for idx in range(n):
             if parent_req is not None:
+                #为该parent请求拼出n个子请求的request_id params
                 request_id, params = parent_req.get_child_info(idx)
 
             # 2) Process raw inputs into the request.
+            #处理原信息得到child request EngineCoreRequest
+            #子请求只是request_id不同，prompt共享parent请求的 这里面也会对该request分词
             request = self.processor.process_inputs(request_id, prompt, params,
                                                     arrival_time, lora_request,
                                                     trace_headers,
@@ -166,11 +176,15 @@ class LLMEngine:
                                                     priority)
 
             # 3) Make a new RequestState and queue.
+            #把这个request的信息加入到output_processor中，在后续llmengine的step()中被output_processor处理
             self.output_processor.add_request(request, parent_req, idx)
 
             # 3) Add the request to EngineCore.
+            #把EngineCoreRequest加入queue
             self.engine_core.add_request(request)
-
+    #这里会被LLM.generate()调用，来处理不断从outputqueue获取enginecore的结果
+    #这里只负责从outputqueue读答案
+    #enginecore.run_engine_core()里面会调用enginecore.step()，来在后台异步调度处理请求
     def step(self) -> list[RequestOutput]:
 
         if self.should_execute_dummy_batch:

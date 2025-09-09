@@ -398,6 +398,7 @@ class MLACommonMetadataBuilder(Generic[M]):
             )
             self.page_size = self.runner.block_size
 
+    #scheduler不区分prefill decode mla atten是需要区分的，这里要做prefill和decode的区分计算
     def reorder_batch(self, input_batch: "InputBatch",
                       scheduler_output: "SchedulerOutput") -> bool:
         # We now want to reorder the batch so that the "decode" requests are and
@@ -410,7 +411,7 @@ class MLACommonMetadataBuilder(Generic[M]):
         prefills = []
         num_decode_tokens = 0
         num_prefill_tokens = 0
-
+        #根据scheduler调度结果的num_scheduled_tokens(每个req本轮要处理多少token)来判断该req是prefill/decode
         for i, req_id in enumerate(input_batch.req_ids):
             num_tokens = scheduler_output.num_scheduled_tokens[req_id]
             # for now treat 1 scheduled token as "decode" even if its not,
@@ -467,7 +468,8 @@ class MLACommonMetadataBuilder(Generic[M]):
             block_table=block_table,
             seq_lens=seq_lens,
         )
-
+    #这里实现的并不是chunked prefill 而是chunked context
+    #因为底层atten函数比如flash_attn_varlen_func并不支持mla的context切分，mla的context比较特殊，不是kv，是ckv
     def build(self, num_reqs: int, num_actual_tokens: int, max_query_len: int,
               common_prefix_len: int) -> M:
         assert self._num_decodes + self._num_prefills == num_reqs
@@ -874,7 +876,7 @@ class MLACommonImpl(MLAAttentionImpl[M], Generic[M]):
         output = None
         iters = len(prefill_metadata.chunked_context.seq_tot)
         workspace = prefill_metadata.chunked_context.workspace
-
+        #对增量q把kv分成多个chunk，然后分别计算，再合并答案 
         for i in range(iters):
             toks = prefill_metadata.chunked_context.seq_tot[i]
 
@@ -960,7 +962,7 @@ class MLACommonImpl(MLAAttentionImpl[M], Generic[M]):
         # v with 0s to match the qk head dim
         v_padded = torch.nn.functional.pad(v, [0, q.shape[-1] - v.shape[-1]],
                                            value=0)
-
+        #这里计算增量q和增量k v的结果
         output = self.flash_attn_varlen_func(
             q=q,
             k=k,
@@ -973,7 +975,7 @@ class MLACommonImpl(MLAAttentionImpl[M], Generic[M]):
             causal=True,
             return_softmax_lse=has_context,
         )
-
+        #这里计算增量q和存量k v(context)的结果
         if has_context:
             suffix_output, suffix_lse = output
             context_output, context_lse = self._compute_prefill_context( \

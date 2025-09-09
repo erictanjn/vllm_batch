@@ -126,6 +126,7 @@ class Qwen2Attention(nn.Module):
             # Number of KV heads is less than TP size, so we replicate
             # the KV heads across multiple tensor parallel GPUs.
             assert tp_size % self.total_num_kv_heads == 0
+        #本地kv头个数=总头个数/tp_size
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
         self.head_dim = hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
@@ -136,7 +137,9 @@ class Qwen2Attention(nn.Module):
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
             self.head_dim,
+            #总的头个数
             self.total_num_heads,
+            #本地kv的头个数
             self.total_num_kv_heads,
             bias=True,
             quant_config=quant_config,
@@ -171,6 +174,7 @@ class Qwen2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        #进入attention之前先@Wkqv得到KQV
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)

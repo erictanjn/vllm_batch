@@ -70,8 +70,7 @@ class DeepseekV2MLP(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        #二者的计算逻辑y=w1x+w3x
-        #所以w1 w3适合融合在一起计算，用了MergedColumnParallelLinear
+        #MLP层只有w1 w2矩阵，只牵扯到tp，底层的层直接用MergedColumnParallelLinear
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size, [intermediate_size] * 2,
             bias=False,
@@ -123,8 +122,9 @@ class DeepseekV2MoE(nn.Module):
         else:
             self.gate.e_score_correction_bias = None
         #这个用来定义专家层
-        #所谓融合FusedMoE 其实就是把down_proj + silu + up_proj 做了融合 即w1 w2 w3都放在一个module了
-        #而不是像qwen2那种dense结构，区分gate_up_proj(mlp1 用MergedColumnParallelLinear)和down_proj(用row切)
+        #所谓融合FusedMoE 其实就是把整个FFN层做了融合 把w1 w2 w3的计算逻辑都放在一个module
+        #而不是像qwen2的ffn是dense结构，直接使用Qwen2MLP
+        #底层是区分gate_up_proj(mlp1 用MergedColumnParallelLinear)和down_proj(用row切)
         self.experts = FusedMoE(
             #n_routed_experts是全局一共有多少个expert，比如v3是256
             num_experts=config.n_routed_experts,
@@ -145,7 +145,7 @@ class DeepseekV2MoE(nn.Module):
         if config.n_shared_experts is not None:
             intermediate_size = (config.moe_intermediate_size *
                                  config.n_shared_experts)
-        #shared_expert是mlp层
+        #shared_expert是mlp层，有可能拆分到多个卡，底层的层是MergedColumnParallelLinear这种
             self.shared_experts = DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
@@ -157,9 +157,12 @@ class DeepseekV2MoE(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
+        #[num_tokens, hidden_dim]
         hidden_states = hidden_states.view(-1, hidden_dim)
-        # 共享专家层
+        # 共享专家层计算
         if self.n_shared_experts is not None:
+            #vllm后面支持了共享专家和普通专家的融合
+            #即把shared expert放在了MoeExpert中，就不走这里了
             shared_output = self.shared_experts(hidden_states)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
@@ -171,7 +174,7 @@ class DeepseekV2MoE(nn.Module):
             # This is a special case to avoid FP16 overflow
             final_hidden_states = self.experts(hidden_states=hidden_states,
                                                router_logits=router_logits)
-        if shared_output is not None:
+        if shared_output is not None:#各expert的结果+共享专家结果汇总
             if hidden_states.dtype != torch.float16:
                 final_hidden_states = final_hidden_states + shared_output
             else:
@@ -196,8 +199,7 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = tensor_model_parallel_all_reduce(
                 final_hidden_states)
             
-        #最终的目标是所有卡进行allreduce答案，因为每张卡上都是全局输入，所以在expert内进行了dp allreduce，上面又进行了
-
+        #最终的目标是所有卡进行allreduce答案，因为每张卡上都是全局输入，所以在expert内进行了dp allreduce，上面又进行了tp，实现全局聚合答案
         return final_hidden_states.view(num_tokens, hidden_dim)
 
 
@@ -392,35 +394,41 @@ class DeepseekV2MLAAttention(nn.Module):
         self.num_heads = num_heads
         tp_size = get_tensor_model_parallel_world_size()
         assert num_heads % tp_size == 0
+        #按头切，一个头肯定在一张卡上
         self.num_local_heads = num_heads // tp_size
 
         self.scaling = self.qk_head_dim**-0.5
         self.rope_theta = rope_theta
         self.max_position_embeddings = max_position_embeddings
 
-        if self.q_lora_rank is not None:
-            self.q_a_proj = ReplicatedLinear(self.hidden_size,
+        if self.q_lora_rank is not None:#控制对q相关的矩阵是否进行降维和升维处理，矩阵压缩降低参数量
+            #这里的q_up q_down并不是mla中的up和down过程 
+            #这里的up+down两个操作的ffn最终实现mla的down，可以被q_proj平替
+            #对q进行降维，所有头共享一个矩阵 q_down矩阵
+            self._q_a_proj = ReplicatedLinear(self.hidden_size,
                                              self.q_lora_rank,
                                              bias=False,
                                              quant_config=quant_config,
                                              prefix=f"{prefix}.q_a_proj")
+            #归一化
             self.q_a_layernorm = RMSNorm(self.q_lora_rank,
                                          eps=config.rms_norm_eps)
+            #再对结果进行升维到[batchsize,seq,qk_head_dim] q_up矩阵
             self.q_b_proj = ColumnParallelLinear(q_lora_rank,
                                                  self.num_heads *
                                                  self.qk_head_dim,
                                                  bias=False,
                                                  quant_config=quant_config,
                                                  prefix=f"{prefix}.q_b_proj")
-        else:
-            self.q_proj = ColumnParallelLinear(self.hidden_size,
+        else:#使用全连接层直接处理q
+            self.q_proj = ColumnParallelLinear(self.hidden_size,#q矩阵
                                                self.num_heads *
                                                self.qk_head_dim,
                                                bias=False,
                                                quant_config=quant_config,
                                                prefix=f"{prefix}.q_proj")
 
-        self.kv_a_proj_with_mqa = ReplicatedLinear(
+        self.kv_a_proj_with_mqa = ReplicatedLinear(#down矩阵
             self.hidden_size,
             self.kv_lora_rank + self.qk_rope_head_dim,
             bias=False,
@@ -428,13 +436,13 @@ class DeepseekV2MLAAttention(nn.Module):
             prefix=f"{prefix}.kv_a_proj_with_mqa")
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank,
                                       eps=config.rms_norm_eps)
-        self.kv_b_proj = ColumnParallelLinear(
+        self.kv_b_proj = ColumnParallelLinear(#kv融合矩阵
             self.kv_lora_rank,
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.kv_b_proj")
-        self.o_proj = RowParallelLinear(self.num_heads * self.v_head_dim,
+        self.o_proj = RowParallelLinear(self.num_heads * self.v_head_dim,#o矩阵
                                         self.hidden_size,
                                         bias=False,
                                         quant_config=quant_config,
@@ -471,7 +479,7 @@ class DeepseekV2MLAAttention(nn.Module):
             use_mla=True,
             # MLA Args
             q_lora_rank=self.q_lora_rank,
-            kv_lora_rank=self.kv_lora_rank,
+            kv_lora_rank=self.kv_lora_rank,#Ckv的维度
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
             qk_head_dim=self.qk_head_dim,
@@ -489,21 +497,32 @@ class DeepseekV2MLAAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+    #hidden_states是ht即增量的q [batchsize,seq_length,hidden_size]
+    #output_shape shape和hidden_states一样
+    #无论对于prefill/decode，attention模块输出都是[batchsize,seq_length,hidden_size]
     ) -> torch.Tensor:
         if self.q_lora_rank is not None:
+            #用来降维q
             ckq = self.q_a_proj(hidden_states)[0]
             hidden_states_or_q_c = self.q_a_layernorm(ckq)
+            #然后把降维后的q输入后续
         else:
+            #如果不降维q，直接把q输入后续
             hidden_states_or_q_c = hidden_states
+        #kv_a_proj_with_mqa:[hidden_size， kv_lora_rank + qk_rope_head_dim]
+        #主要是给ht降维
+        #通过ht@kv_a_proj_with_mqa(hidden_states)得到：
+        # Ckv [batchsize,seq_length,kv_lora_rank]
+        # K_pe [batchsize,seq_length,qk_rope_head_dim]
         kv_c, k_pe = self.kv_a_proj_with_mqa(hidden_states)[0].split(
             [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         kv_c_normed = self.kv_a_layernorm(kv_c.contiguous())
-        return self.mla_attn(hidden_states_or_q_c,
-                             kv_c_normed,
-                             k_pe,
+        return self.mla_attn(hidden_states_or_q_c, #ht 
+                             #这里的kv_c_normed和k_pe是增量h计算得到的，并不是kv cache中的Ckv和k_pe
+                             kv_c_normed, #Ckv(用来计算不做rope的K和V)
+                             k_pe,#K_pe(要做rope的K)
                              output_shape=hidden_states.shape)
 
-#专家层
 class DeepseekV2DecoderLayer(nn.Module):
 
     def __init__(
@@ -546,6 +565,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         )
 
         if (config.n_routed_experts is not None
+            #从第first_k_dense_replace(3)层以后，才是moe，前面都是dense连接
                 and layer_idx >= config.first_k_dense_replace
                 and layer_idx % config.moe_layer_freq == 0):
             self.mlp = DeepseekV2MoE(
@@ -554,6 +574,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
             )
         else:
+            #1-3层的dense层
             self.mlp = DeepseekV2MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -592,12 +613,15 @@ class DeepseekV2DecoderLayer(nn.Module):
             hidden_states *= 1. / self.routed_scaling_factor
         hidden_states, residual = self.post_attention_layernorm(
             hidden_states, residual)
+        #调用专家层
         hidden_states = self.mlp(hidden_states)
         if isinstance(self.mlp, DeepseekV2MLP) and \
             hidden_states.dtype == torch.float16:
             # This is a special case to avoid FP16 overflow
             hidden_states *= 1. / self.routed_scaling_factor
             residual *= 1. / self.routed_scaling_factor
+        #这output依旧是[batchsize,seq,hidden_size]
+        #最后一层并没有@lm_head，计算logits这一步在DeepseekV2ForCausalLM中进行
         return hidden_states, residual
 
 
@@ -617,6 +641,7 @@ class DeepseekV2Model(nn.Module):
         self.vocab_size = config.vocab_size
 
         if get_pp_group().is_first_rank:
+        #最后一层transformer会过一个output embedding[hidden_size,vocab_size]
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -624,7 +649,7 @@ class DeepseekV2Model(nn.Module):
                 prefix=f"{prefix}.embed_tokens")
         else:
             self.embed_tokens = PPMissingLayer()
-
+        #每个layer是一个transformer层(DeepseekV2DecoderLayer attention+ffn)，个数是num_hidden_layers
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV2DecoderLayer(
@@ -655,6 +680,7 @@ class DeepseekV2Model(nn.Module):
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, IntermediateTensors]:
         if get_pp_group().is_first_rank:
+             #第一层transformer会过一个input embedding[vocab_size,hidden_size]
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
@@ -664,7 +690,7 @@ class DeepseekV2Model(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-
+        #对于多个transformer层，前面层的输出是下个层的输入
         for layer in self.layers[self.start_layer:self.end_layer]:
             hidden_states, residual = layer(positions, hidden_states, residual)
 
@@ -711,6 +737,14 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
     ) -> Union[torch.Tensor, IntermediateTensors]:
         hidden_states = self.model(input_ids, positions, intermediate_tensors,
                                    inputs_embeds)
+        #DeepseekV2ForCausalLM输出shape=输入hidden_states [batchsize,seq,hidden_size]
+        #对于prefill，理论上输出应该是[batchsize,1,hidden_size]，即每个request返回一个token
+        #但返回的是[batchsize,seq_length,hidden_size]，即对seq每个token都有预测的值，这里只管计算
+        #后续有两步得到[batchsize,1,1] 具体某个request对应的next token
+        #1.最后一层transformer调用compute_logits使用lm_head矩阵，得到[batchsize,seq_length,vocab_size] 即计算logits
+        #2.采样sampler，把logits变成next token
+        #对于decode，hidden_states本身就是[batchsize,1,hidden_size]，output也是[batchsize,1,hidden_size]
+        #上面那两步也需要进行
         return hidden_states
 
     def compute_logits(
@@ -746,39 +780,43 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
 
     def load_weights(self, weights: Iterable[Tuple[str,
                                                    torch.Tensor]]) -> Set[str]:
+        #这是DeepseekV2MLP的层 共享专家层
         stacked_params_mapping = [
+            #shard_id是切分的维度
             # (param_name, shard_name, shard_id)
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
 
-        #把w1 w3合成一个para name了，相当于在外部存储的w1w3是分开存的，加载到para内存后
-        # w1w3合并在一起，叫experts.w13
-        #这个map是全量参数的map，因为每个进程都拿到的外部模型参数都是全量的，只是加载到内存的不一定是全部，只加载自己负责的ep和tp那部分
+        #这是DeepseekV2MOE的层
+        #把w1 w3合成一个para name了，相当于在外部存储的w1w3是分开存的，加载到内存的para后
+        #把w1w3合并在一起，叫experts.w13
+        #这个map是全量参数的map，因为每个进程都拿到的外部模型参数都是全量的，只是加载到内存只加载自己负责的ep和tp那部分
         # Params for weights, fp8 weight scales, fp8 activation scales
         # (param_name, weight_name, expert_id, shard_id)
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
+            ckpt_gate_proj_name="gate_proj",#w1
+            ckpt_down_proj_name="down_proj",#w2
+            ckpt_up_proj_name="up_proj",#w3
             num_experts=self.config.n_routed_experts)
         
-        #self.named_parameters()是pytorch中，module的自带函数，会自动递归遍历模型
-        #根据Python代码中定义的模型结构拿到每层的各个权重，name以及对应权重和loaded_weight一致
-        #params是内存中处理后的权重,把外部加载进来的权重按照dict的格式load进来
+        #self.named_parameters()是pytorch中，module的自带函数，会自动递归遍历model/module
+        #根据Python代码中定义的模型结构拿到每层结构，params是内存中处理后的权重
+        # 和loaded_weight(外部加载进来的权重)一致，把loaded_weight按照dict的格式load到params_dict，这个其实是在model实例中
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         #weights是从外部读进来的权重，也是权重的名字-权重对
-        #假设name是model.layers.26.mlp.experts.62.down_proj.weight，loaded_weight是对应的权重
+        #假设name是model.layers.26.mlp.experts.62.down_proj.weight，loaded_weight是外部加载对应的权重
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-            #区分层index
+            #这里用index跳过推测性解码的层
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
 
             for (param_name, weight_name, shard_id) in stacked_params_mapping:
+                #load DeepseekV2MLP层
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
                     continue
@@ -802,7 +840,7 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 break
-            else:#这里处理load expert模块
+            else:#load DeepseekV2MOE ffn层 这里需要对w13处理，所以单独有load逻辑
                 #主要实现的是把load进来的参数加载到模型文件的类(params_dict)中，会有一些矩阵的合并，比如w1w3
                 for mapping in expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
@@ -815,16 +853,16 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
                         continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
-                    #调用FusedMoE的weight_loader方法
-                    #对某个特定expert进行load
-                    #已经是从所有模型权重中选择expert ID后的了，后面加载只需要考虑tp即可
+                    #这里调用不同module的weight_loader方法，实现不同模块的加载
+                    #调用FusedMoE的weight_loader方法，对某个特定expert进行load
+                    #这里已经是从所有模型权重中选择expert ID后了，后面加载只需要考虑tp即可
                     weight_loader(param,
                                   loaded_weight,
                                   name,
                                   shard_id=shard_id,
                                   expert_id=expert_id)
                     break
-                else:
+                else: #load 其他层 比如attention
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
@@ -838,6 +876,8 @@ class DeepseekV2ForCausalLM(nn.Module, SupportsPP):
                         continue
 
                     param = params_dict[name]
+                    #对代码中定义的每个module，用其自己的weight_loader加载权重
+                    #attention中的各模型权重都是标准tp，直接使用ColumnParallelLinear这种即可
                     weight_loader = getattr(param, "weight_loader",
                                             default_weight_loader)
                     weight_loader(param, loaded_weight)
@@ -859,3 +899,4 @@ def get_spec_layer_idx_from_weight_name(config: PretrainedConfig,
             if weight_name.startswith(f"model.layers.{layer_idx+i}."):
                 return layer_idx + i
     return None
+

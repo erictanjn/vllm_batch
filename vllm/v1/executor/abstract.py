@@ -77,8 +77,11 @@ class Executor(ExecutorBase):
         self,
         scheduler_output,
     ) -> Union[ModelRunnerOutput, Future[ModelRunnerOutput]]:
+        #让所有workers 对同样的数据(scheduler_output) 执行一个func(execute_model)
+        #最终会调用worker 的 execute_model方法
         output = self.collective_rpc("execute_model",
                                      args=(scheduler_output, ))
+        #所有worker返回的结果都一样，只把第一个worker的结果返回作为最终结果即可
         return output[0]
 
     @property

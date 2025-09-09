@@ -102,6 +102,30 @@ class AttentionBackend(ABC):
 
 @dataclass
 class AttentionMetadata:
+    """
+        假设我们有一个批次，包含以下请求：
+
+        预填充请求1：输入句子 "Hello, how are you?"，包含5个token。
+
+        预填充请求2：输入句子 "What is your name?"，包含5个token。
+
+        预填充请求3：输入句子 "Tell me a joke."，包含4个token。
+
+        解码请求1：模型已经生成了 "Hello"，现在需要生成下一个token。
+
+        解码请求2：模型已经生成了 "What"，现在需要生成下一个token。
+
+        解码请求3：模型已经生成了 "Tell"，现在需要生成下一个token。
+
+        在这个例子中：
+
+        num_prefills = 3：因为有3个预填充请求。
+
+        num_prefill_tokens = 14：因为3个预填充请求总共需要处理14个token（5 + 5 + 4）。
+
+        num_decode_tokens = 3：因为有3个解码请求，每个请求对应一个token的生成。
+    """
+    #当前batch的配置，一个batch可能同时存在prefill和decode
     """Attention metadata for prefill and decode batched together."""
     # Total number of prefill requests.
     num_prefills: int
@@ -127,6 +151,7 @@ class AttentionMetadata:
 
     # Enable/disable KV scales calculation. This is so that we can disable the
     # calculation until after prefill and cuda graph capture.
+    #控制是否需要计算kv的缩放值，一般这个值用于给k v归一化，将 key 和 value 的值映射到一个特定的范围内。
     enable_kv_scales_calculation: bool
 
     @property

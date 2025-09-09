@@ -13,7 +13,8 @@ if TYPE_CHECKING:
                                  MultiModalPlaceholderDict)
     from vllm.multimodal.inputs import MultiModalInputs
 
-
+#这里的用法要求 声明的TextPrompt 必须是dict {"prompt": "Hello, world!"}
+#即key必须叫prompt
 class TextPrompt(TypedDict):
     """Schema for a text prompt."""
 
@@ -230,7 +231,7 @@ class EncoderDecoderInputs(TypedDict):
     decoder: Union[TokenInputs, "MultiModalInputs"]
     """The inputs for the decoder portion."""
 
-
+#SingletonInputs可以是TokenInputs类型也可以是MultiModalInputs类型
 SingletonInputs = Union[TokenInputs, "MultiModalInputs"]
 """
 A processed :class:`SingletonPrompt` which can be passed to

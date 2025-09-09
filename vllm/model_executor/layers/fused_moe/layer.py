@@ -68,10 +68,13 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         raise NotImplementedError
 
 
+#w1 w3都是类似于MergedColumnParallel的列切矩阵
+#可以看到w13是torch.nn.Parameter，没有直接使用MergedColumnParallel，不像mixtral
+#自己用torch.nn.Parameter实现的相关加载计算逻辑，自己的算子，因为要实现ep切分，所以不能用MergedColumnParallel
+#MergedColumnParallel只支持tp
 @CustomOp.register("unquantized_fused_moe")
 class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
     """MoE method without quantization."""
-    #这里的num_experts其实是local_num_experts，在单卡上初始化local_num_experts个专家的权重
     def create_weights(self, layer: torch.nn.Module, num_experts: int,
                        hidden_size: int, intermediate_size_per_partition: int,
                        params_dtype: torch.dtype, **extra_weight_attrs):
@@ -315,8 +318,9 @@ def determine_expert_map(
             torch.arange(0, local_num_experts, dtype=torch.int32)
     return (local_num_experts, expert_map)
 
-
+#FusedMoE的的ep/tp都是对全局卡的，要么ep则tp=1，要么tp则ep=1
 class FusedMoE(torch.nn.Module):
+    
     """FusedMoE layer for MoE models.
 
     This layer contains both MergedColumnParallel weights (gate_up_proj /
@@ -389,7 +393,8 @@ class FusedMoE(torch.nn.Module):
                 raise ValueError("Duplicate layer name: {}".format(prefix))
             compilation_config.static_forward_context[prefix] = self
             self.layer_name = prefix
-        #ep_rank是在下面基于dp/tp配置得到的，同时更新每个进程(卡)对应的moe module中的各种rank配置
+        #每个进程(卡)的ep_rank是在下面基于自己的dp/tp配置得到的(dp/tp是attention的配置)
+        #同时更新自己的FusedMoE module中的各种配置
 
         #开启ep会把moe module的tp_size设为1，这个和attention module的tp不冲突，那边dp+tp处理attention，tp_size不为1
         if use_ep:
@@ -451,6 +456,7 @@ class FusedMoE(torch.nn.Module):
         assert self.quant_method is not None
 
         moe_quant_params = {
+            #这里的num_experts其实是local_num_experts，在单卡上初始化local_num_experts个专家的权重
             "num_experts": self.local_num_experts,
             "hidden_size": hidden_size,
             "intermediate_size_per_partition":
@@ -462,7 +468,6 @@ class FusedMoE(torch.nn.Module):
         if (self.quant_method.__class__.__name__
                 in ("GPTQMarlinMoEMethod", "CompressedTensorsWNA16MoEMethod")):
             moe_quant_params["intermediate_size_full"] = intermediate_size
-
         self.quant_method.create_weights(layer=self, **moe_quant_params)
 
     def _load_per_tensor_weight_scale(self, shard_id: str,
@@ -525,10 +530,14 @@ class FusedMoE(torch.nn.Module):
                            expert_data=expert_data,
                            tp_rank=tp_rank)
     
-    #expert_data是需要加载到该卡上的权重，是合并了w1w3的矩阵，loaded_weight是某个expert的w1w3权重，是存储了w1/w3的权重
-    # 这里只需要考虑用tp切分权重，把这个expert的w1 w3 loaded_weight用tp列切，然后拼成一个大矩阵
+    #expert_data是需要加载到该卡上的权重，是内存中合并了w1w3的矩阵，loaded_weight是外部加载某个expert w1/w3的权重
+    # 这里只需要考虑用tp切分权重，把这个expert的w1 w3的loaded_weight用tp列切，然后拼成一个大矩阵
     #w1 w3都是类似于MergedColumnParallel的列切矩阵，没有直接使用MergedColumnParallel，自己实现的，所以可以合并；
     # w2是行切
+
+    #因为DS FFN中w1 w3二者的计算逻辑为y=w1(x)+w3(x) 然后output=w2(y)
+    #所以w1 w3适合融合在一起计算，因为牵扯到ep逻辑，所以自己用param实现，没用MergedColumnParallel
+    #shared 取值为w1 w3 来区分现在加载进来的权重是w1还是w3
     def _load_w13(self, expert_data: torch.Tensor, shard_dim: int,
                   shard_id: str, loaded_weight: torch.Tensor, tp_rank: int):
 
@@ -537,18 +546,21 @@ class FusedMoE(torch.nn.Module):
         shard_size = expert_data.shape[shard_dim] // 2
         #这里用shard_size*tp_rank作为起点，在shard_dim维度(行或列)，从loaded_weight提取shard_size行/列
         #相当于把属于自己tp切分的那一份提取出来
+        #如果使用ep，tp=1，大家rank都是0，那么就会把自己负责的整个expert都加载上来
         loaded_weight = loaded_weight.narrow(shard_dim, shard_size * tp_rank,
                                              shard_size)
-        #这里会把w1和w3拼在一起，合并成一个大矩阵，w1在左边，w3在右边，para_name都是experts.w13...
+        #w1 w3在加载的时候分别调用这个方法，只是映射到内存都是w13这一个矩阵，para_name都是experts.w13...
+        #这里会把w1和w3拼在一起，合并成一个大矩阵，w1在左边，w3在右边，把值load到para
         # Narrow parameter and load.
         # w1, gate_proj: Load into first logical weight of w13.
+        #初始化一个w1 和 w3
         if shard_id == "w1":
             expert_data = expert_data.narrow(shard_dim, 0, shard_size)
         # w3, up_proj: Load into second logical weight of w13.
         else:
             assert shard_id == "w3"
             expert_data = expert_data.narrow(shard_dim, shard_size, shard_size)
-        #把外部的矩阵切分到内存中的expert_data，即params
+        #把外部的矩阵切分的值拷贝到内存中的expert_data，即params
         expert_data.copy_(loaded_weight)
     
     #w2按照行切
@@ -597,8 +609,9 @@ class FusedMoE(torch.nn.Module):
     def weight_loader(self, param: torch.nn.Parameter,
                       loaded_weight: torch.Tensor, weight_name: str,
                       shard_id: str, expert_id: int) -> None:
-        #在这里将全局专家索引转换为本地专家索引。如果当前节点不负责该专家（即 expert_id == -1），则跳过加载
-        #本node只负责加载本node的expert
+        #本卡只负责加载本卡的expert，具体实现如下：
+        #输入expert_id是全局专家索引，在这里将全局专家索引转换为本地专家索引
+        #如果当前节点不负责该专家（即得到的expert_id == -1），则跳过加载
         expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
         if expert_id == -1:
             return
@@ -719,8 +732,8 @@ class FusedMoE(torch.nn.Module):
                                     loaded_weight=loaded_weight,
                                     expert_id=expert_id)
             return
-        #走到这里说明该node负责该expert的加载，且loaded_weight就是该expert的参数
-        #已经是选择expert后的结果了，即本卡需要负责这个expert的加载，在下面的函数中加载时只考虑TP即可
+        #走到这里说明该卡负责该expert的加载，loaded_weight就是该expert的参数
+        #已经是选择expert后的结果了，在下面的函数中加载时只考虑TP切分模型参数即可
         # Case model weights
         if "weight" in weight_name:
             self._load_model_weight_or_group_weight_scale(
@@ -773,7 +786,7 @@ class FusedMoE(torch.nn.Module):
         return topk_weights, topk_ids
     
     #naive_multicast是组播，每个卡把自己的local data一对多串行广播给其他卡，最终所有卡都会有全部的数据分片
-    #cu_tokens_across_dp_cpu [0,100,200,400] 
+    #cu_tokens_across_dp_cpu [100,200,400] 
     #表示 dp0处理0-99 token dp1 100-199 dp2 200-399
     def naive_multicast(self, x: torch.Tensor,
                         cu_tokens_across_dp_cpu: torch.Tensor):
@@ -784,16 +797,29 @@ class FusedMoE(torch.nn.Module):
         buffer = torch.empty((cu_tokens_across_dp_cpu[-1], x.size(1)),
                              device=x.device,
                              dtype=x.dtype)
-        #先把自己的数据copy进buffer
+        #先把自己那份数据copy进buffer，别的位置都是初始值0
         start = 0 if self.dp_rank == 0 else cu_tokens_across_dp_cpu[
             self.dp_rank - 1]
         end = cu_tokens_across_dp_cpu[self.dp_rank]
         buffer[start:end, :].copy_(x)
-        #对dp_group内的卡(所有卡加起来有全量数据)，把其他卡的数据copy到本地buffer
+
+        #对dp_group内其他卡广播自己的数据，同时接受其他卡的数据到本地buffer，最终每张卡都有全量数据
         for idx in range(get_dp_group().world_size):
             start = 0 if idx == 0 else cu_tokens_across_dp_cpu[idx - 1]
             end = cu_tokens_across_dp_cpu[idx]
+            #这个函数的意思是
+            #local_rank==idx时，把数据广播给其他rank；否则接收root方的数据，直接覆盖本地buffer
             get_dp_group().broadcast(buffer[start:end, :], idx)
+
+        """
+        整个过程如下：假设有3个rank 0 1 2
+        假设本rank为0 
+        本地执行 broadcast(buffer[start:end, :], 0) 把本地local数据给1 2 1和2是接收方，写到自己的buffer中
+        本地执行 broadcast(buffer[start:end, :], 1) rank1把的本地local数据给0 2，0和2是接收方
+        本地执行 broadcast(buffer[start:end, :], 2) rank2把的本地local数据给0 1，0和1是接收方
+
+        最终每张卡都有全量数据
+        """
 
         return buffer
 
@@ -804,22 +830,25 @@ class FusedMoE(torch.nn.Module):
         else:
             return torch.ops.vllm.moe_forward(hidden_states, router_logits,
                                               self.layer_name)
-    #当前hidden_states和router_logits都只是dp切分过后的本地负责的token的计算结果
-    #dp group内不同(数据切片不同)，tp group内相同(gate网络每张卡都一样，输入数据也一样 )
-    #hidden_states [num_tokens,hidden_size]
-    #router_logits [num_tokens,n_experts]
+    #当前hidden_states和router_logits都只是dp切分过后的本地负责的token的计算结果 local_num_tokens
+    #dp group内不同(数据切片不同)，tp group内相同(gate网络每张卡都一样，输入数据也一样)
+    #hidden_states [local_num_tokens,hidden_size]
     def forward_impl(self, hidden_states: torch.Tensor,
                      router_logits: torch.Tensor):
         assert self.quant_method is not None
 
         if self.dp_size > 1:
+            #cu_tokens_across_dp_cpu这个的信息在之前set context的时候就做了，计算每张卡负责哪些local数据
+            #[32, 64, 96]([dp_size]) 表示 0-31 dp_0负责 32-63 dp_1负责等
             cu_tokens_across_dp_cpu = get_forward_context(
             ).dp_metadata.cu_tokens_across_dp_cpu
 
-            #后续tp/ep size都是self.tp_size * self.dp_size，即全部卡数，无论是tp/ep，都要在全部卡上进行切分
-            #所以要求每张卡要有一样的输入数据，但每个卡上的hidden_states是dp切分过的，只有自己负责的数据
-            #naive_multicast是组播，把本地计算的hidden_states中间结果和路由结果跨dp广播到所有卡，给tp/ep用
-            #最终所有卡都会有全部的hidden_states与router_logits信息
+            #后续tp/ep size都是self.tp_size * self.dp_size，即全部卡数，无论是tp/ep，都要在全部卡上分配
+            #tp要求每张卡要有一样的输入数据，比较好理解；
+            #ep因为使用allreduce实现聚合结果，不是alltoall，所以也需要每张卡有一样的输入数据
+            #但每个卡上的hidden_states是dp划分过的，只有自己负责的数据
+            #naive_multicast是组播，把本地之前attention计算的hidden_states和路由结果跨dp广播到所有卡，给tp/ep用
+            #最终所有卡都会有全局的hidden_states与router_logits信息
 
             #hidden_states [num_tokens(local_tokens*dp_size),hidden_size]
             hidden_states = self.naive_multicast(hidden_states,
@@ -832,8 +861,9 @@ class FusedMoE(torch.nn.Module):
             router_logits = self.naive_multicast(router_logits,
                                                  cu_tokens_across_dp_cpu)
             
-        #其实这里naive_multicast效果是相当于allgather，但是串行效率更低
-        #相比moe all2all dispatch 把local token发送给需要的expert 数据传输更多 
+        #其实这里naive_multicast效果是相当于allgather，但因为是串行所以效率更低
+        #allgather要求数据分片大小一致，组播没这个要求，这里可能每张卡local_num_token不一样，所以用组播
+        #二者通信量应该差不多，但和moe all2all dispatch比(把local token发送给需要的expert)，数据传输更多 
             
         #这时候，每张卡已经有数据并行的全局全量hidden_states和router_logits
         
@@ -854,7 +884,7 @@ class FusedMoE(torch.nn.Module):
             e_score_correction_bias=self.e_score_correction_bias,
             activation=self.activation,
         )
-        #这时候每张卡的final_hidden_states都是全局矩阵，但并没有做卡间和node间的reduce
+        #这时候每张卡的final_hidden_states都是全局矩阵，但并没有做node内卡间和node间的reduce
         #只在expert()中做了卡内expert对token的reduce
         #所以需要全局allreduce，所以每张卡先在自己的dp_group内allreduce
         #再从全局矩阵中提取自己负责的那部分数据

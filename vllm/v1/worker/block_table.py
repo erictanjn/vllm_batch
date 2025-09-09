@@ -21,7 +21,7 @@ class BlockTable:
         self.max_num_blocks_per_req = max_num_blocks_per_req
         self.pin_memory = pin_memory
         self.device = device
-
+        #gpu上的kv 和cpu上的kv 
         self.block_table = torch.zeros(
             (max_num_reqs, max_num_blocks_per_req),
             device=self.device,
@@ -67,6 +67,7 @@ class BlockTable:
         self.block_table_np[[src, tgt]] = self.block_table_np[[tgt, src]]
 
     def commit(self, num_reqs: int) -> None:
+        #block_table会被block_table_cpu完全拷贝
         self.block_table[:num_reqs].copy_(self.block_table_cpu[:num_reqs],
                                           non_blocking=True)
 

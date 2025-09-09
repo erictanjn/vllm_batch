@@ -166,6 +166,7 @@ class TP1DraftModelRunner(ModelRunnerWrapperBase):
         self,
         model_input: ModelRunnerInputBase,
         kv_caches: List[torch.Tensor],
+        #之前正常模型得到的hidden_states
         previous_hidden_states: Optional[torch.Tensor] = None,
         intermediate_tensors: Optional[IntermediateTensors] = None,
         num_steps: int = 1,

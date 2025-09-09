@@ -46,11 +46,15 @@ class Request:
         self.stop_reason: Union[int, str, None] = None
         assert sampling_params.max_tokens is not None
         self.max_tokens = sampling_params.max_tokens
-
+        
+        #prompt str版
         self.prompt = prompt
+        #prompt token版
         self.prompt_token_ids = prompt_token_ids
         self.num_prompt_tokens = len(self.prompt_token_ids)
+        #生成的token
         self._output_token_ids: list[int] = []
+        #全部token 一开始是prompt token 后面生成的output token也会加进来
         self._all_token_ids: list[int] = self.prompt_token_ids.copy()
         self.spec_token_ids: list[int] = []
         self.num_computed_tokens = 0
@@ -150,6 +154,7 @@ class Request:
 class RequestStatus(enum.IntEnum):
     """Status of a request."""
     WAITING = enum.auto()
+    #req需要被检查才能变成WAITING
     WAITING_FOR_FSM = enum.auto()
     RUNNING = enum.auto()
     PREEMPTED = enum.auto()

@@ -74,9 +74,13 @@ def device_loading_context(module: torch.nn.Module,
     for name, p in module.named_parameters():
         if p.device.type == "cpu":
             original_device_states[name] = p.device
+            #这里是把mem上的参数move到GPU 而不是copy
             p.data = p.data.to(target_device)
         # Parameters already on target device are not touched
-
+    #在外面调用with device_loading_context()，执行上面的逻辑，把模型参数move到GPU
+    #然后执行yield module，把当前函数暂停，并把module返回
+    #等外面的with device_loading_context()代码块执行完后，无论是否成功，都要执行finally
+    #把模型参数在pin mem上再重新copy一份，保证内存上也有一份
     try:
         yield module
 
@@ -417,12 +421,15 @@ class DefaultModelLoader(BaseModelLoader):
     def load_model(self, vllm_config: VllmConfig) -> nn.Module:
         device_config = vllm_config.device_config
         model_config = vllm_config.model_config
+        #target_device是在config中的
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(vllm_config=vllm_config)
 
             weights_to_load = {name for name, _ in model.named_parameters()}
+            #调用model.load_weights(外面读进来的权重)，把自己负责的那部分权重加载到mem上，放到model实例中
+            #每个model都有load_weights()
             loaded_weights = model.load_weights(
                 self._get_all_weights(model_config, model))
             self.counter_after_loading_weights = time.perf_counter()
@@ -438,7 +445,7 @@ class DefaultModelLoader(BaseModelLoader):
                     raise ValueError(
                         "Following weights were not initialized from "
                         f"checkpoint: {weights_not_loaded}")
-
+            #在这里会把加载进来的权重move到target_device上
             _process_weights_after_loading(model, model_config, target_device)
 
         return model.eval()

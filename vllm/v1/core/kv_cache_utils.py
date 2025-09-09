@@ -93,6 +93,7 @@ class PrefixCachingMetrics:
 
 
 @dataclass
+#这是一个双向链表 node里面存着hash值和token ids
 class KVCacheBlock:
     """KV-cache block metadata."""
     # Block ID, ranging from 0 to num_gpu_blocks - 1.
@@ -516,11 +517,11 @@ def _get_kv_cache_config_uniform_type(vllm_config: VllmConfig,
     Returns:
         The generated KVCacheConfig
     """
-
+    #每个page的大小
     page_sizes = {layer.page_size_bytes for layer in kv_cache_spec.values()}
     assert len(page_sizes) == 1
     page_size = page_sizes.pop()
-
+    #计算可以分配的block数量 总可用显存/每个page的大小/每个layer的数量
     num_blocks = int(available_memory // page_size // num_layers)
     num_blocks = max(num_blocks, 0)
 

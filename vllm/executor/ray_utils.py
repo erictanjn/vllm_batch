@@ -125,6 +125,7 @@ try:
                                           "IntermediateTensors"]],
         ) -> Union["ModelRunnerOutput", Tuple["SchedulerOutput",
                                               "IntermediateTensors"]]:
+            #返回值可以是ModelRunnerOutput(对最后一个pp rank) 或者 Tuple(对其他pp rank)
             # This method is used by Ray Compiled Graph to execute the model,
             # and it needs a special logic of self.setup_device_if_necessary()
             self.setup_device_if_necessary()
@@ -133,6 +134,7 @@ try:
                 scheduler_output, intermediate_tensors = scheduler_output
             else:
                 scheduler_output, intermediate_tensors = scheduler_output, None
+            #在这里让每个worker执行自己的model_runner.execute_model()得到output
             output = self.worker.model_runner.execute_model(
                 scheduler_output, intermediate_tensors)
             if isinstance(output, IntermediateTensors):

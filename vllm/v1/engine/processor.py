@@ -171,6 +171,8 @@ class Processor:
         # 2. For multimodal models with a merged preprocessor, preprocess
         #   multimodal data and expand prompt token ids accordingly.
         # 3. Apply prompt adapter to prompt token ids if one exists.
+
+        #这里会对prompt分词，生成token ids
         preprocessed_inputs = self.input_preprocessor.preprocess(
             prompt,
             request_id=request_id,

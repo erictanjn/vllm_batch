@@ -36,7 +36,7 @@ if(VLLM_FLASH_ATTN_SRC_DIR)
   )
 else()
   FetchContent_Declare(
-          vllm-flash-attn
+          vllm-flash-attn#这里把flashattention的代码加到本地代码库
           GIT_REPOSITORY https://github.com/vllm-project/flash-attention.git
           GIT_TAG 9bfa9869829d8c593527eb34c5271d0090f7ccc9 
           GIT_PROGRESS TRUE

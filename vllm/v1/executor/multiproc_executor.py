@@ -79,6 +79,7 @@ class MultiprocExecutor(Executor):
         # Create workers
         self.workers: list[WorkerProcHandle] = []
         for rank in range(self.world_size):
+            #拉起来world size个worker
             worker = WorkerProc.make_worker_process(self.vllm_config, rank,
                                                     rank,
                                                     distributed_init_method,
@@ -91,6 +92,7 @@ class MultiprocExecutor(Executor):
         for w in self.workers:
             w.worker_response_mq.wait_until_ready()
 
+    #同步调用 把data和执行function 广播给worker 并且从worker得到结果
     def collective_rpc(self,
                        method: Union[str, Callable],
                        timeout: Optional[float] = None,
@@ -108,9 +110,11 @@ class MultiprocExecutor(Executor):
             else:
                 send_method = cloudpickle.dumps(
                     method, protocol=pickle.HIGHEST_PROTOCOL)
+            #把数据(scheduler调度的结果，即本批需要处理的reqs)和func操作 广播给所有worker
             self.rpc_broadcast_mq.enqueue((send_method, args, kwargs))
 
             responses = [None] * self.world_size
+            #把每个worker返回的结果返回
             for w in self.workers:
                 dequeue_timeout = timeout - (time.monotonic() - start_time
                                              ) if timeout is not None else None
@@ -358,6 +362,8 @@ class WorkerProc:
         SUCCESS = auto()
         FAILURE = auto()
 
+    #worker起来后，执行这个循环
+    #不断获取executor广播来的数据，然后执行推理，再把结果返回给executor
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
         while True:

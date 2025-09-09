@@ -694,6 +694,7 @@ if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
         "LoRA dynamic loading & unloading is enabled in the API server. "
         "This should ONLY be used for local development!")
 
+    #会等整个函数执行完才返回，会把lora加载进来，然后激活
     @router.post("/v1/load_lora_adapter",
                  dependencies=[Depends(validate_json_request)])
     async def load_lora_adapter(request: LoadLoRAAdapterRequest,
@@ -705,7 +706,7 @@ if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
                                 status_code=response.code)
 
         return Response(status_code=200, content=response)
-
+    
     @router.post("/v1/unload_lora_adapter",
                  dependencies=[Depends(validate_json_request)])
     async def unload_lora_adapter(request: UnloadLoRAAdapterRequest,
@@ -826,7 +827,7 @@ async def init_app_state(
         base_model_paths=base_model_paths,
         lora_modules=args.lora_modules,
         prompt_adapters=args.prompt_adapters,
-    )
+    )asyncio.create_task
     await state.openai_serving_models.init_static_loras()
     state.openai_serving_chat = OpenAIServingChat(
         engine_client,

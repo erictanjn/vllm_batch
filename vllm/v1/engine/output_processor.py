@@ -312,6 +312,7 @@ class OutputProcessor:
                     request_outputs.append(request_output)
 
             # Free completed requests.
+            #把完成推理的req释放掉
             if finish_reason is not None:
                 self.request_states.pop(req_id)
                 if not engine_core_output.finished:

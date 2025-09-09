@@ -1378,6 +1378,7 @@ def fused_experts_impl(hidden_states: torch.Tensor,
     cache13 = torch.empty(M * top_k_num * max(N, w2.shape[1]),
                           device=hidden_states.device,
                           dtype=hidden_states.dtype)
+    #[num_tokens, num_experts, 2*intermediate_size]
     intermediate_cache1 = cache13[:M * top_k_num * N].view(
         (M, topk_ids.shape[1], N))
     intermediate_cache3 = cache13[:M * top_k_num * w2.shape[1]].view(
@@ -1501,8 +1502,9 @@ def fused_experts_impl(hidden_states: torch.Tensor,
         #假设这张卡上有多个expert对该token处理，这里相当于在单卡上对该token用这多个expert用moe_sum算子进行聚合
         #然后后面再用dp tp在卡间和node间聚合
         #这些聚合都是在dim0为num_tokens=全局token [num_tokens,hidden_size]这张大表的基础上聚合
-        #大家都是一份数据，所以直接allreduce即可
-        #不过里面的内容不一样，是每张卡每个expert计算的结果
+        #大家都是一份数据，所以直接allreduce即可，不过里面的内容不一样，是每张卡每个expert计算的结果
+
+        #这里是对单token在单卡上的多expert间聚合
         ops.moe_sum(intermediate_cache3.view(*intermediate_cache3.shape),
                     out_hidden_states[begin_chunk_idx:end_chunk_idx])
     return out_hidden_states

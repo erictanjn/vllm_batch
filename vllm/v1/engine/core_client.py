@@ -43,7 +43,7 @@ class EngineCoreClient(ABC):
     * SyncMPClient: ZMQ + background proc EngineCore (for LLM)
     * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
     """
-
+    #根据不同的配置 生成引擎的不同的实现
     @staticmethod
     def make_client(
         multiprocess_mode: bool,
@@ -143,7 +143,7 @@ class EngineCoreClient(ABC):
     async def pin_lora_async(self, lora_id: int) -> bool:
         raise NotImplementedError
 
-
+#单进程实现 for v0
 class InprocClient(EngineCoreClient):
     """
     InprocClient: client for in-process EngineCore. Intended 
@@ -228,7 +228,7 @@ class BackgroundResources:
                 # Send shutdown signal.
                 shutdown_sender.send(b'')
 
-
+# multi-proc EngineCore.
 class MPClient(EngineCoreClient):
     """
     MPClient: base client for multi-proc EngineCore.
@@ -319,7 +319,7 @@ def _process_utility_output(output: UtilityOutput,
     else:
         future.set_result(output.result)
 
-
+#离线前端client
 class SyncMPClient(MPClient):
     """Synchronous client for multi-proc EngineCore."""
 
@@ -373,6 +373,7 @@ class SyncMPClient(MPClient):
                 shutdown_socket.close(linger=0)
                 out_socket.close(linger=0)
 
+        #新起一个线程一直从outputqueue读取enginecore的结果
         # Process outputs from engine in separate thread.
         self.output_queue_thread = Thread(target=process_outputs_socket,
                                           name="EngineCoreOutputQueueThread",
@@ -436,7 +437,7 @@ class SyncMPClient(MPClient):
     def execute_dummy_batch(self) -> None:
         self._call_utility("execute_dummy_batch")
 
-
+#在线引擎
 class AsyncMPClient(MPClient):
     """Asyncio-compatible client for multi-proc EngineCore."""
 

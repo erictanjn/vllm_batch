@@ -370,6 +370,9 @@ class LoRAModelManager(AdapterModelManager):
     def adapter_slots(self) -> int:
         return self.lora_slots
 
+    #把该lora权重应用到model的各个module中 比如attention.q_proj
+    #q_proj可能是一个ColumnParallelLinearWithLoRA
+    #这些lora参数已经被初始化在GPU中了
     def activate_adapter(
         self,
         lora_id: int,
